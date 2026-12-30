@@ -1,8 +1,12 @@
 name: release-windows
 
-# Builds Windows binaries and publishes a release whose version auto-increments
-# from a patch-level base (default 0.0.1). Runs on every push to main, on manual
-# dispatch, and on v* tags (a tag overrides the auto-computed version).
+# Builds the Windows release bundle and publishes it. The bundle is a ready-to-use
+# folder (anyech.exe + anyech.conf + setup-cert.ps1 + mkcert.exe + README), not
+# just a bare binary, because the DoH use case needs the certificate tooling.
+#
+# Version auto-increments from a patch-level base (default 0.0.1). Runs on every
+# push to main, on manual dispatch, and on v* tags (a tag overrides the computed
+# version).
 on:
   push:
     branches: [main]
@@ -23,7 +27,6 @@ concurrency:
 
 env:
   BASE_VERSION: '0.0.1'
-  BINARY: anyech
 
 jobs:
   release:
@@ -90,34 +93,11 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Releasing v$version (previous: $latest)"
 
-      - name: Build
+      - name: Package
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          ldflags="-s -w -X main.version=${VERSION}"
-          mkdir -p dist
-          for arch in amd64 arm64; do
-            GOOS=windows GOARCH="$arch" CGO_ENABLED=0 \
-              go build -trimpath -ldflags "$ldflags" \
-              -o "dist/${BINARY}-${VERSION}-windows-${arch}.exe" .
-          done
-          ls -l dist
-
-      - name: Archive and checksum
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          cd dist
-          for exe in *.exe; do
-            zip -q "${exe%.exe}.zip" "$exe"
-            echo "archived ${exe%.exe}.zip"
-          done
-          sha256sum *.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+        run: ./scripts/package-windows.sh "$VERSION" dist
 
       - name: Publish release
         uses: softprops/action-gh-release@v2

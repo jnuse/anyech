@@ -1,0 +1,119 @@
+# anyech —— 浏览器 DoH 端点
+
+本目录是一个可直接使用的 Windows 分发包。目标链路：
+
+```
+浏览器 --HTTPS--> anyech(本机 :8080) --HTTPS+ECH--> 私有 DoH
+```
+
+## 目录内容
+
+| 文件 | 说明 |
+| --- | --- |
+| `anyech.exe` | 主程序 |
+| `anyech.conf` | 配置，**使用前必须改 `upstream`** |
+| `setup-cert.ps1` | 证书生成 / 安装信任 / 卸载，三合一 |
+| `mkcert.exe` | 本地 CA 工具（由 setup-cert.ps1 调用） |
+| `README.md` | 本文件 |
+
+## 三步上手
+
+### 1. 改配置
+
+编辑 `anyech.conf`，把 `upstream` 换成你的私有 DoH 域名：
+
+```ini
+upstream = https://你的私有DoH域名
+```
+
+其余项通常不用动。`ech-dns-name = crypto.cloudflare.com` 保留即可
+—— Cloudflare 全网共用同一套 ECH key，DoH 域名本身不发布记录。
+
+### 2. 生成并安装证书
+
+**以管理员身份**打开 PowerShell，切到本目录：
+
+```powershell
+cd <本目录>
+.\setup-cert.ps1
+```
+
+它会：
+- 把 mkcert 的本地 CA 装进「受信任的根证书颁发机构」
+- 生成 `localhost.pem` / `localhost-key.pem`，覆盖 `localhost`、`127.0.0.1`、`::1`
+
+### 3. 启动 anyech
+
+```powershell
+.\anyech.exe
+```
+
+看到这行就成功了：
+
+```
+anyech: listening on 127.0.0.1:8080 (https), forwarding to https://... with mandatory ECH
+```
+
+### 4. 配置浏览器
+
+Chrome / Edge：`设置 → 隐私和安全 → 安全 → 使用安全 DNS → 自定义`
+
+填：
+
+```
+https://localhost:8080/dns-query
+```
+
+`https://127.0.0.1:8080/dns-query` 也可以，证书两个名字都覆盖了。
+
+## 验证是否真的生效
+
+配好浏览器后打开任意网站。如果 anyech 控制台出现请求日志，说明浏览器真的在用它。
+没有日志就是没生效 —— DoH 失败时浏览器会**静默回退**到普通 DNS，不会有提示。
+
+## 分步操作
+
+```powershell
+.\setup-cert.ps1 status      # 查看当前状态
+.\setup-cert.ps1 generate    # 只生成证书，不动信任库
+.\setup-cert.ps1 install     # 生成 + 安装信任（默认）
+.\setup-cert.ps1 uninstall   # 移除 CA 信任并删除证书
+```
+
+`-Force` 覆盖已存在的证书。
+
+## 改了配置后热重载
+
+```powershell
+.\anyech.exe reload
+```
+
+监听端口和证书路径的改动需要重启；上游地址、ECH 配置等可以热重载。
+
+## 常见问题
+
+**浏览器提示证书无效**
+`setup-cert.ps1` 需要管理员权限才能写系统信任库。用管理员 PowerShell 重跑。
+
+**想用 127.0.0.1 而不是 localhost**
+证书已覆盖，直接填即可。若仍报错，检查 `anyech.conf` 的 `sni-allow`。
+
+**启动报 `contained no supported ECH configs`**
+`ech-dns-name` 指向的域名没发布 ECH 记录。用 `crypto.cloudflare.com`。
+
+**启动报 `dial tcp ... i/o timeout`**
+`doh = https://223.5.5.5/dns-query` 只用于查询 ECH 配置。若这项失败，
+换成能访问的 DoH 解析器。
+
+**端口 8080 被占用**
+VS Code 之类的工具可能自动转发了 8080。换一个端口：
+```ini
+listen = 127.0.0.1:9090
+```
+浏览器地址同步改成 `https://localhost:9090/dns-query`。
+
+**卸载证书**
+```powershell
+.\setup-cert.ps1 uninstall
+```
+然后重启浏览器。
