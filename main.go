@@ -17,6 +17,10 @@ import (
 	"time"
 )
 
+// version is the release version, overridden at build time via
+// -ldflags "-X main.version=...".
+var version = "dev"
+
 type config struct {
 	listen        string
 	upstream      *url.URL
@@ -25,6 +29,7 @@ type config struct {
 	fetchFromDNS  bool   // fetch the source list from a DNS HTTPS record
 	dohURL        string // DNS-over-HTTPS resolver endpoint
 	echDNSName    string // name whose HTTPS record is queried
+	showVersion   bool   // print the version and exit
 }
 
 func main() {
@@ -38,6 +43,10 @@ func main() {
 		}
 		fmt.Fprintf(os.Stderr, "anyech: %v\n", err)
 		os.Exit(2)
+	}
+	if cfg.showVersion {
+		fmt.Printf("anyech %s\n", version)
+		return
 	}
 	if err := run(cfg); err != nil {
 		log.Fatal(err)
@@ -60,12 +69,16 @@ func parseConfig(args []string) (*config, error) {
 	echDNSName := fs.String("ech-dns-name", "", "name to query for the HTTPS record (default: upstream host)")
 	outerSNI := fs.String("outer-sni", "", "override the ECH outer SNI (public_name) sent in cleartext")
 	hpkeKeyStr := fs.String("hpke-public-key", "", "override the ECH HPKE public key (base64)")
+	showVersion := fs.Bool("version", false, "print the version and exit")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
 	if extra := fs.Args(); len(extra) > 0 {
 		return nil, fmt.Errorf("unexpected arguments: %s", strings.Join(extra, " "))
+	}
+	if *showVersion {
+		return &config{showVersion: true}, nil
 	}
 
 	if *upstreamStr == "" {

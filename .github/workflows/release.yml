@@ -1,0 +1,134 @@
+name: release-windows
+
+# Builds Windows binaries and publishes a release whose version auto-increments
+# from a patch-level base (default 0.0.1). Runs on every push to main, on manual
+# dispatch, and on v* tags (a tag overrides the auto-computed version).
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Explicit version to release (e.g. 0.0.5). Empty = auto-increment.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
+env:
+  BASE_VERSION: '0.0.1'
+  BINARY: anyech
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # need all tags to compute the next version
+          fetch-tags: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        shell: bash
+        run: go test ./...
+
+      - name: Compute version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+
+          # Highest existing semver tag, ignoring pre-releases and suffixes.
+          latest=$(git tag -l 'v[0-9]*' \
+            | sed -E 's/^v//' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n1 || true)
+          latest=${latest:-$BASE_VERSION}
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            # v1.2.3 -> 1.2.3
+            version="${REF_NAME#v}"
+          elif [ -n "${INPUT_VERSION:-}" ]; then
+            version="$INPUT_VERSION"
+          elif [ "$latest" = "$BASE_VERSION" ] && ! git rev-parse -q --verify "refs/tags/v$BASE_VERSION" >/dev/null; then
+            # Nothing released yet: start at the base version.
+            version="$BASE_VERSION"
+          else
+            # Patch-level auto-increment: 0.0.1 -> 0.0.2 -> ...
+            major=$(echo "$latest" | cut -d. -f1)
+            minor=$(echo "$latest" | cut -d. -f2)
+            patch=$(echo "$latest" | cut -d. -f3)
+            version="$major.$minor.$((patch + 1))"
+          fi
+
+          if ! echo "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::invalid version '$version' (expected X.Y.Z)"
+            exit 1
+          fi
+          # A pushed v* tag is itself the release; only guard auto/explicit bumps.
+          if [ "$REF_TYPE" != "tag" ] && git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::tag v$version already exists"
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version (previous: $latest)"
+
+      - name: Build
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ldflags="-s -w -X main.version=${VERSION}"
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            GOOS=windows GOARCH="$arch" CGO_ENABLED=0 \
+              go build -trimpath -ldflags "$ldflags" \
+              -o "dist/${BINARY}-${VERSION}-windows-${arch}.exe" .
+          done
+          ls -l dist
+
+      - name: Archive and checksum
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          Get-ChildItem dist -Filter *.exe | ForEach-Object {
+            $zip = $_.FullName -replace '\.exe$', '.zip'
+            Compress-Archive -Path $_.FullName -DestinationPath $zip -Force
+            Write-Host "archived $zip"
+          }
+          Get-ChildItem dist -Filter *.zip | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Out-File -Encoding ascii -Append dist/SHA256SUMS.txt
+          }
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt

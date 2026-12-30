@@ -18,6 +18,21 @@ go build -o anyech .
 
 Requires Go 1.25+ (client-side ECH lives in the standard `crypto/tls`).
 
+The release version is injected at link time and printed by `-version`:
+
+```
+go build -trimpath -ldflags "-s -w -X main.version=0.0.1" -o anyech .
+anyech -version
+```
+
+### Windows releases
+
+`.github/workflows/release.yml` builds Windows binaries (`amd64`, `arm64`) and
+publishes a GitHub release with `.zip` archives and `SHA256SUMS.txt`. Versions
+auto-increment at the patch level starting from `0.0.1`: every push to `main`
+releases the next patch (`0.0.1`, `0.0.2`, ...). Pushing a `v*` tag releases that
+exact version, and a manual run can pass an explicit version.
+
 ## Usage
 
 ```
@@ -34,6 +49,7 @@ anyech -upstream https://host [flags]
 | `-ech-dns-name` | Name to query for the `HTTPS` record (default: the upstream host). |
 | `-outer-sni` | Override the ECH outer SNI (`public_name`) sent in cleartext. |
 | `-hpke-public-key` | Override the HPKE public key (base64). |
+| `-version` | Print the build version and exit. |
 
 Base64 input accepts standard or URL-safe alphabets, with or without padding.
 
