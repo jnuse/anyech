@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 )
 
@@ -15,6 +16,10 @@ import (
 type inboundTLS struct {
 	allow map[string]bool // lowercased allowed SNI values; nil means "any"
 	cert  *tls.Certificate
+
+	// allowEmptySNI permits handshakes that carry no SNI. This is required for
+	// clients dialling an IP literal, which never send one.
+	allowEmptySNI bool
 }
 
 var errSNINotAllowed = errors.New("inbound SNI not allowed")
@@ -30,6 +35,11 @@ func newInboundTLS(certFile, keyFile string, allow []string) (*inboundTLS, error
 		for _, name := range allow {
 			if name = normalizeSNI(name); name != "" {
 				t.allow[name] = true
+				// Accepting an IP in the allow list implies clients will dial that
+				// IP, and such clients send no SNI.
+				if net.ParseIP(name) != nil {
+					t.allowEmptySNI = true
+				}
 			}
 		}
 		if len(t.allow) == 0 {
@@ -66,9 +76,19 @@ func (t *inboundTLS) config() *tls.Config {
 	}
 }
 
+// allowed reports whether a handshake for serverName may proceed.
+//
+// A client connecting to an IP literal sends no SNI at all (RFC 6066 forbids IP
+// addresses in server_name), so an empty ServerName is accepted as long as one of
+// the configured names is itself an IP. Otherwise refusing empty SNI would make
+// "https://127.0.0.1" impossible to use while adding no real protection: the
+// certificate still has to match the address the client dialled.
 func (t *inboundTLS) allowed(serverName string) bool {
 	if t.allow == nil {
 		return true
+	}
+	if serverName == "" {
+		return t.allowEmptySNI
 	}
 	return t.allow[normalizeSNI(serverName)]
 }

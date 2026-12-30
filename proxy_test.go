@@ -45,9 +45,40 @@ func TestInboundTLSSNIAllowList(t *testing.T) {
 	if err := dial("evil.test"); err == nil {
 		t.Fatal("disallowed SNI should be rejected")
 	}
-	// A client that sends no SNI must not pass either.
+	// A name-only allow list must still reject connections that carry no SNI:
+	// otherwise the list would not actually pin anything.
 	if err := dial(""); err == nil {
-		t.Fatal("empty SNI should be rejected")
+		t.Fatal("empty SNI should be rejected when only names are allowed")
+	}
+}
+
+// TestInboundTLSAllowListWithIPAcceptsEmptySNI covers the IP-literal case:
+// clients dialling an IP never send SNI, so an allow list containing that IP has
+// to accept an empty ServerName or "https://127.0.0.1" could never work.
+func TestInboundTLSAllowListWithIPAcceptsEmptySNI(t *testing.T) {
+	cert, _ := selfSignedCertNames(t, "localhost", "127.0.0.1")
+	in := &inboundTLS{cert: &cert}
+	in.allow = map[string]bool{"localhost": true, "127.0.0.1": true}
+	in.allowEmptySNI = true
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.TLS = in.config()
+	srv.StartTLS()
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+
+	// No SNI, as a client dialling the IP would do.
+	c, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("empty SNI should be allowed when an IP is in the allow list: %v", err)
+	}
+	c.Close()
+
+	// A disallowed name is still rejected.
+	if _, err := tls.Dial("tcp", addr, &tls.Config{
+		ServerName: "evil.test", InsecureSkipVerify: true,
+	}); err == nil {
+		t.Fatal("disallowed SNI should still be rejected")
 	}
 }
 
