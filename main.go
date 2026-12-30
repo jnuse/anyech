@@ -10,10 +10,14 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -21,20 +25,48 @@ import (
 // -ldflags "-X main.version=...".
 var version = "dev"
 
+// defaultListen binds loopback only: anyech forwards everything to a single
+// upstream, so exposing it on all interfaces by default would hand the network
+// an open relay.
+const defaultListen = "127.0.0.1:8080"
+
 type config struct {
 	listen        string
 	upstream      *url.URL
-	echConfigList []echConfig // source list (from -ech-config-list), may be nil
+	upstreamPath  string // fixed upstream path; "" keeps the inbound path
+	upstreamAddr  string // explicit host:port to dial; "" resolves name
+	hostsPaths    []string
+	configPath    string   // config file in use, for reload
+	origArgs      []string // original command line, replayed on reload
+	echConfigList []echConfig
 	overrides     echOverrides
 	fetchFromDNS  bool   // fetch the source list from a DNS HTTPS record
 	dohURL        string // DNS-over-HTTPS resolver endpoint
 	echDNSName    string // name whose HTTPS record is queried
-	showVersion   bool   // print the version and exit
+	echRefresh    time.Duration
+	showVersion   bool // print the version and exit
+
+	// Inbound TLS termination.
+	tlsCert        string
+	tlsKey         string
+	sniAllow       []string
+	trustedProxies []*net.IPNet
 }
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("anyech: ")
+
+	// Subcommands: "anyech reload" asks a running instance to re-read its
+	// config file. Everything else is the server itself.
+	if len(os.Args) > 1 && os.Args[1] == "reload" {
+		if err := sendReload(); err != nil {
+			fmt.Fprintf(os.Stderr, "anyech: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("anyech: reload requested")
+		return
+	}
 
 	cfg, err := parseConfig(os.Args[1:])
 	if err != nil {
@@ -57,18 +89,31 @@ func parseConfig(args []string) (*config, error) {
 	fs := flag.NewFlagSet("anyech", flag.ContinueOnError)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "anyech: reverse proxy with mandatory Encrypted Client Hello.\n\n")
-		fmt.Fprintf(fs.Output(), "Usage: anyech -upstream https://host [flags]\n\n")
+		fmt.Fprintf(fs.Output(), "Usage: anyech [-config file] -upstream https://host [flags]\n")
+		fmt.Fprintf(fs.Output(), "       anyech reload\n\n")
+		fmt.Fprintf(fs.Output(), "Flags override values from the config file, which defaults to\n")
+		fmt.Fprintf(fs.Output(), "%s next to the executable.\n\n", configFileName)
 		fs.PrintDefaults()
 	}
 
-	listen := fs.String("listen", ":8080", "address to listen on for inbound HTTP requests")
+	var fc *fileConfig
+	configPath := fs.String("config", "", "config file path (default: "+configFileName+" next to the executable)")
+
+	listen := fs.String("listen", "", "address to listen on for inbound requests (default "+defaultListen+")")
 	upstreamStr := fs.String("upstream", "", "upstream URL to forward all requests to, e.g. https://example.com (required)")
+	upstreamPath := fs.String("upstream-path", "", "fixed upstream request path, replacing the inbound path (e.g. /dns-query)")
+	upstreamAddr := fs.String("upstream-addr", "", "connect to this host:port instead of resolving the upstream name (avoids a plaintext DNS lookup)")
 	echListStr := fs.String("ech-config-list", "", "base64 ECHConfigList to use as the source config (optional)")
 	fetchFromDNS := fs.Bool("ech-from-dns", false, "fetch the source ECHConfigList from the upstream's DNS HTTPS record")
-	dohURL := fs.String("doh", defaultDoHURL, "DNS-over-HTTPS resolver endpoint for -ech-from-dns")
+	echRefresh := fs.Duration("ech-refresh", 0, "re-fetch the ECHConfigList from DNS at this interval (0 disables)")
+	dohURL := fs.String("doh", "", "DNS-over-HTTPS resolver endpoint for -ech-from-dns (default "+defaultDoHURL+")")
 	echDNSName := fs.String("ech-dns-name", "", "name to query for the HTTPS record (default: upstream host)")
 	outerSNI := fs.String("outer-sni", "", "override the ECH outer SNI (public_name) sent in cleartext")
 	hpkeKeyStr := fs.String("hpke-public-key", "", "override the ECH HPKE public key (base64)")
+	tlsCert := fs.String("tls-cert", "", "PEM certificate for the inbound listener (enables HTTPS; requires -tls-key)")
+	tlsKey := fs.String("tls-key", "", "PEM private key for the inbound listener (requires -tls-cert)")
+	sniAllow := fs.String("sni-allow", "", "comma-separated SNI names accepted on the inbound listener (default: accept any)")
+	trustedProxies := fs.String("trusted-proxies", "", "comma-separated CIDRs whose X-Forwarded-* headers are trusted")
 	showVersion := fs.Bool("version", false, "print the version and exit")
 
 	if err := fs.Parse(args); err != nil {
@@ -81,10 +126,44 @@ func parseConfig(args []string) (*config, error) {
 		return &config{showVersion: true}, nil
 	}
 
-	if *upstreamStr == "" {
+	// Load the config file first so flags can override it. An explicitly named
+	// file must exist; the default one is optional.
+	path := *configPath
+	if path == "" {
+		if p, err := defaultConfigPath(); err == nil && fileExists(p) {
+			path = p
+		}
+	}
+	if path != "" {
+		loaded, err := loadConfigFile(path)
+		if err != nil {
+			if *configPath == "" && errors.Is(err, os.ErrNotExist) {
+				// Optional default file vanished between checks; ignore.
+			} else {
+				return nil, fmt.Errorf("load config file: %w", err)
+			}
+		} else {
+			fc = loaded
+			log.Printf("loaded config from %s", path)
+		}
+	}
+
+	// Resolve each setting: flag if given, else file, else default.
+	pickStr := func(flagVal string, fileVal *string, def string) string {
+		if flagVal != "" {
+			return flagVal
+		}
+		if fileVal != nil {
+			return *fileVal
+		}
+		return def
+	}
+
+	upstreamRes := pickStr(*upstreamStr, fc.field(func(f *fileConfig) *string { return f.Upstream }), "")
+	if upstreamRes == "" {
 		return nil, errors.New("-upstream is required")
 	}
-	u, err := url.Parse(*upstreamStr)
+	u, err := url.Parse(upstreamRes)
 	if err != nil {
 		return nil, fmt.Errorf("invalid -upstream: %w", err)
 	}
@@ -96,13 +175,46 @@ func parseConfig(args []string) (*config, error) {
 	}
 
 	cfg := &config{
-		listen:    *listen,
-		upstream:  u,
-		overrides: echOverrides{outerSNI: *outerSNI},
+		listen:       pickStr(*listen, fc.field(func(f *fileConfig) *string { return f.Listen }), defaultListen),
+		upstream:     u,
+		upstreamPath: pickStr(*upstreamPath, fc.field(func(f *fileConfig) *string { return f.UpstreamPath }), ""),
+		upstreamAddr: pickStr(*upstreamAddr, fc.field(func(f *fileConfig) *string { return f.UpstreamAddr }), ""),
+		overrides: echOverrides{
+			outerSNI: pickStr(*outerSNI, fc.field(func(f *fileConfig) *string { return f.OuterSNI }), ""),
+		},
+		hostsPaths: defaultHostsPaths(),
+	}
+	if cfg.upstreamPath != "" && !strings.HasPrefix(cfg.upstreamPath, "/") {
+		return nil, fmt.Errorf("-upstream-path must start with /, got %q", cfg.upstreamPath)
+	}
+	if cfg.upstreamAddr != "" {
+		addr, err := validateUpstreamAddr(cfg.upstreamAddr)
+		if err != nil {
+			return nil, fmt.Errorf("-upstream-addr: %w", err)
+		}
+		cfg.upstreamAddr = addr
 	}
 
-	if *echListStr != "" {
-		raw, err := decodeBase64(*echListStr)
+	tlsCertRes := pickStr(*tlsCert, fc.field(func(f *fileConfig) *string { return f.TLSCert }), "")
+	tlsKeyRes := pickStr(*tlsKey, fc.field(func(f *fileConfig) *string { return f.TLSKey }), "")
+	if (tlsCertRes == "") != (tlsKeyRes == "") {
+		return nil, errors.New("-tls-cert and -tls-key must be given together")
+	}
+	cfg.tlsCert, cfg.tlsKey = tlsCertRes, tlsKeyRes
+
+	if v := pickStr(*sniAllow, fc.field(func(f *fileConfig) *string { return f.SNIAllow }), ""); v != "" {
+		cfg.sniAllow = splitList(v)
+	}
+	if v := pickStr(*trustedProxies, fc.field(func(f *fileConfig) *string { return f.TrustedProxies }), ""); v != "" {
+		nets, err := parseTrustedProxies(v)
+		if err != nil {
+			return nil, fmt.Errorf("-trusted-proxies: %w", err)
+		}
+		cfg.trustedProxies = nets
+	}
+
+	if v := pickStr(*echListStr, fc.field(func(f *fileConfig) *string { return f.EchConfigList }), ""); v != "" {
+		raw, err := decodeBase64(v)
 		if err != nil {
 			return nil, fmt.Errorf("invalid -ech-config-list: %w", err)
 		}
@@ -116,25 +228,36 @@ func parseConfig(args []string) (*config, error) {
 		cfg.echConfigList = list
 	}
 
-	if *hpkeKeyStr != "" {
-		key, err := decodeBase64(*hpkeKeyStr)
+	if v := pickStr(*hpkeKeyStr, fc.field(func(f *fileConfig) *string { return f.HpkePublicKey }), ""); v != "" {
+		key, err := decodeBase64(v)
 		if err != nil {
 			return nil, fmt.Errorf("invalid -hpke-public-key: %w", err)
 		}
 		cfg.overrides.publicKey = key
 	}
 
-	if *fetchFromDNS {
+	fetchFromDNSRes := *fetchFromDNS || fc.bool(func(f *fileConfig) *bool { return f.EchFromDNS })
+	dohRes := pickStr(*dohURL, fc.field(func(f *fileConfig) *string { return f.Doh }), defaultDoHURL)
+	echRefreshRes := *echRefresh
+	if echRefreshRes == 0 {
+		echRefreshRes = fc.dur(func(f *fileConfig) *time.Duration { return f.EchRefresh })
+	}
+
+	if echRefreshRes != 0 && !fetchFromDNSRes {
+		return nil, errors.New("-ech-refresh requires -ech-from-dns")
+	}
+	if fetchFromDNSRes {
 		if cfg.echConfigList != nil {
 			return nil, errors.New("-ech-from-dns cannot be combined with -ech-config-list")
 		}
-		dohU, err := url.Parse(*dohURL)
+		dohU, err := url.Parse(dohRes)
 		if err != nil || dohU.Scheme != "https" {
-			return nil, fmt.Errorf("-doh must be an https URL, got %q", *dohURL)
+			return nil, fmt.Errorf("-doh must be an https URL, got %q", dohRes)
 		}
 		cfg.fetchFromDNS = true
-		cfg.dohURL = *dohURL
-		cfg.echDNSName = *echDNSName
+		cfg.dohURL = dohRes
+		cfg.echRefresh = echRefreshRes
+		cfg.echDNSName = pickStr(*echDNSName, fc.field(func(f *fileConfig) *string { return f.EchDNSName }), "")
 		if cfg.echDNSName == "" {
 			cfg.echDNSName = u.Hostname()
 		}
@@ -146,7 +269,19 @@ func parseConfig(args []string) (*config, error) {
 		return nil, errors.New("no ECH configuration: provide -ech-from-dns, -ech-config-list, or -outer-sni and -hpke-public-key")
 	}
 
+	cfg.configPath = path
+	cfg.origArgs = args
 	return cfg, nil
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func run(cfg *config) error {
@@ -165,21 +300,140 @@ func run(cfg *config) error {
 		return err
 	}
 
-	proxy := newProxy(cfg.upstream, echConfigList)
+	transport := newECHTransport(cfg.upstream, echConfigList, log.Printf)
+	connectAddrs, addrSource := resolveConnectAddrs(
+		cfg.upstream.Hostname(), upstreamPort(cfg.upstream), cfg.upstreamAddr, cfg.hostsPaths)
+	transport.connectAddrs = connectAddrs
+	transport.addrSource = addrSource
+	handler := newProxyHandler(cfg, transport, log.Printf)
+
 	srv := &http.Server{
 		Addr:              cfg.listen,
-		Handler:           proxy,
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("listening on %s, forwarding to %s with mandatory ECH", cfg.listen, cfg.upstream.Redacted())
+	ln, err := net.Listen("tcp", cfg.listen)
+	if err != nil {
+		return err
+	}
+
+	if cfg.tlsCert != "" {
+		in, err := newInboundTLS(cfg.tlsCert, cfg.tlsKey, cfg.sniAllow)
+		if err != nil {
+			ln.Close()
+			return err
+		}
+		srv.TLSConfig = in.config()
+		// Handing the listener to ServeTLS (rather than wrapping it ourselves)
+		// is what lets net/http install its HTTP/2 support; it clones TLSConfig
+		// and adds "h2" to NextProtos.
+		log.Printf("listening on %s (https), forwarding to %s with mandatory ECH", ln.Addr(), cfg.upstream.Redacted())
+	} else {
+		log.Printf("listening on %s (http), forwarding to %s with mandatory ECH", ln.Addr(), cfg.upstream.Redacted())
+	}
 	if sni := cfg.overrides.outerSNI; sni != "" {
 		log.Printf("ECH outer SNI overridden to %q", sni)
 	}
 	if cfg.overrides.publicKey != nil {
 		log.Printf("ECH HPKE public key overridden (%d bytes)", len(cfg.overrides.publicKey))
 	}
-	return srv.ListenAndServe()
+	if len(cfg.sniAllow) > 0 {
+		log.Printf("inbound SNI restricted to %s", strings.Join(cfg.sniAllow, ", "))
+	}
+	if len(cfg.trustedProxies) > 0 {
+		log.Printf("trusting X-Forwarded-* from %d CIDR(s)", len(cfg.trustedProxies))
+	}
+	if cfg.echRefresh > 0 {
+		log.Printf("refreshing ECHConfigList every %s", cfg.echRefresh)
+	}
+	log.Printf("upstream address %s (resolved via %s)", strings.Join(connectAddrs, ", "), describeAddrSource(addrSource))
+
+	pidPath, err := writePIDFile()
+	if err != nil {
+		log.Printf("warning: cannot write %s, 'anyech reload' will not work: %v", pidFileName, err)
+	} else {
+		defer removePIDFile()
+		log.Printf("wrote %s; run 'anyech reload' after editing %s",
+			pidFileName, filepath.Base(cfg.configPath))
+	}
+	_ = pidPath
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if cfg.echRefresh > 0 {
+		go refreshECHConfigs(ctx, cfg, transport)
+	}
+
+	// reloads rebuilds the upstream-side state from the config file. The inbound
+	// listener keeps running so existing connections are not dropped; only new
+	// upstream connections pick up the change. Settings that would require
+	// rebinding the listener are reported as needing a restart.
+	state := &runtimeState{transport: transport, handler: handler, cfg: cfg}
+	reloadCh := watchReload()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if cfg.tlsCert != "" {
+			errCh <- srv.ServeTLS(ln, "", "")
+		} else {
+			errCh <- srv.Serve(ln)
+		}
+	}()
+
+	for {
+		select {
+		case err := <-errCh:
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		case <-ctx.Done():
+			log.Printf("shutting down")
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				srv.Close()
+			}
+			cancel()
+			state.transport.CloseIdleConnections()
+			return nil
+		case <-reloadCh:
+			if err := state.reload(srv); err != nil {
+				log.Printf("reload failed, keeping previous configuration: %v", err)
+			}
+		}
+	}
+}
+
+// refreshECHConfigs periodically re-reads the ECHConfigList from DNS and installs
+// it into the transport, so a rotated upstream key does not require a restart.
+// Failures leave the current config in place: the upstream's own retry config
+// (handled in echTransport.dialTLS) remains the last-resort recovery path.
+func refreshECHConfigs(ctx context.Context, cfg *config, transport *echTransport) {
+	ticker := time.NewTicker(cfg.echRefresh)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		source, err := fetchECHSource(cfg.dohURL, cfg.echDNSName)
+		if err != nil {
+			log.Printf("ECH refresh failed, keeping current config: %v", err)
+			continue
+		}
+		list, err := buildECHConfigList(source, cfg.overrides)
+		if err != nil {
+			log.Printf("ECH refresh produced an unusable config, keeping current one: %v", err)
+			continue
+		}
+		if transport.SetECHConfig(list) {
+			log.Printf("installed refreshed ECHConfigList for %s", cfg.echDNSName)
+		}
+	}
 }
 
 // fetchECHSource fetches and parses the ECHConfigList published in name's DNS

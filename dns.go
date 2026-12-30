@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // dnsTypeHTTPS is the RR type code for HTTPS (SVCB-compatible) records.
@@ -17,6 +18,23 @@ const dnsTypeHTTPS = 65
 const svcParamKeyECH = 5
 
 const defaultDoHURL = "https://cloudflare-dns.com/dns-query"
+
+// dohClient is used for ECH config lookups. It deliberately does not use
+// http.DefaultClient: that one honours ProxyFromEnvironment, so in an
+// environment with an HTTP proxy configured the DoH query (and therefore the
+// real upstream name) would be sent through the proxy instead of straight to
+// the resolver.
+var dohClient = &http.Client{
+	Timeout: 10 * time.Second,
+	Transport: &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          4,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	},
+}
 
 var errDNSParse = errors.New("malformed DNS message")
 
@@ -37,7 +55,7 @@ func fetchECHConfigListDNS(ctx context.Context, dohURL, name string) ([]byte, er
 	req.Header.Set("Accept", "application/dns-message")
 	req.Header.Set("User-Agent", "anyech")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := dohClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

@@ -214,14 +214,23 @@ func genX25519(t *testing.T) *ecdh.PrivateKey {
 
 func selfSignedCert(t *testing.T, name string) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
+	return selfSignedCertNames(t, name)
+}
+
+// selfSignedCertNames issues a self-signed certificate valid for every given
+// name. ECH needs this: the outer handshake verifies the certificate against the
+// ECH public_name, while the accepted inner handshake verifies it against the
+// real name.
+func selfSignedCertNames(t *testing.T, names ...string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate cert key: %v", err)
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: name},
-		DNSNames:              []string{name},
+		Subject:               pkix.Name{CommonName: names[0]},
+		DNSNames:              names,
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature,

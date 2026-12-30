@@ -1,0 +1,52 @@
+# anyech configuration.
+# Place this next to anyech.exe as "anyech.conf"; it is picked up automatically.
+# Command-line flags override values set here.
+
+# --- inbound ---------------------------------------------------------------
+# Loopback only by default: anyech forwards everything to a single upstream,
+# so binding all interfaces would expose an open relay.
+listen = 127.0.0.1:8080
+
+# Terminate inbound TLS (optional). Both must be given together.
+# tls-cert = cert.pem
+# tls-key  = key.pem
+
+# Restrict the plaintext SNI accepted on the inbound listener. Strongly
+# recommended whenever tls-cert is set, otherwise anyech will complete a
+# handshake for any name pointed at it.
+# sni-allow = anyech.example
+
+# Trust X-Forwarded-* only from these peers (comma-separated CIDRs).
+# trusted-proxies = 127.0.0.0/8
+
+# --- upstream --------------------------------------------------------------
+upstream = https://example.com
+
+# Fixed upstream path, replacing whatever the client requested.
+# Needed for single-route upstreams such as a DoH endpoint.
+# upstream-path = /dns-query
+
+# Connect to this host:port instead of resolving the upstream name. Avoids a
+# plaintext DNS lookup, which would otherwise reveal the real name even though
+# ECH hides it from the TLS handshake. Leave empty to use the hosts file and
+# then the system resolver.
+# upstream-addr = 192.0.2.10:443
+
+# --- ECH -------------------------------------------------------------------
+# Fetch the ECHConfigList from the upstream's DNS HTTPS record.
+ech-from-dns = true
+
+# Re-fetch it periodically so a rotated upstream key needs no restart.
+ech-refresh = 5m
+
+# Resolver used for the lookup above (not the upstream itself).
+doh = https://223.5.5.5/dns-query
+
+# Name to query (default: the upstream host).
+# ech-dns-name = example.com
+
+# Alternatively, provide the config directly (mutually exclusive with
+# ech-from-dns), or override individual fields of a fetched config.
+# ech-config-list = AEX+DQBB...
+# outer-sni       = public.example
+# hpke-public-key = AViB1Bo+...
