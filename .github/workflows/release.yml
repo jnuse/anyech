@@ -27,7 +27,7 @@ env:
 
 jobs:
   release:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,20 +106,18 @@ jobs:
           ls -l dist
 
       - name: Archive and checksum
-        shell: pwsh
+        shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          Get-ChildItem dist -Filter *.exe | ForEach-Object {
-            $zip = $_.FullName -replace '\.exe$', '.zip'
-            Compress-Archive -Path $_.FullName -DestinationPath $zip -Force
-            Write-Host "archived $zip"
-          }
-          Get-ChildItem dist -Filter *.zip | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)" | Out-File -Encoding ascii -Append dist/SHA256SUMS.txt
-          }
-          Get-Content dist/SHA256SUMS.txt
+          set -euo pipefail
+          cd dist
+          for exe in *.exe; do
+            zip -q "${exe%.exe}.zip" "$exe"
+            echo "archived ${exe%.exe}.zip"
+          done
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
