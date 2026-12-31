@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -81,7 +82,18 @@ type echTransport struct {
 	mu      sync.Mutex
 	list    []byte      // current serialized ECHConfigList
 	tlsConf *tls.Config // built from list; immutable once installed
-	rt      *http.Transport
+
+	// rts is a small pool of independent transports. An HTTP/2 transport keeps
+	// at most one connection per address, and a single stuck HTTP/2 connection
+	// takes down every request routed to it. Spreading requests across a few
+	// transports means one stuck connection fails roughly one shard's worth of
+	// requests instead of all of them. Address selection state (active,
+	// cooldowns, EWMA) is shared by all of them because dialTLS runs on the
+	// echTransport itself.
+	rts []*http.Transport
+
+	// nextShard rotates the starting shard for each request.
+	nextShard atomic.Uint32
 
 	// tlsBase is cloned when building each tls.Config, so callers can add
 	// settings (extra roots, etc.) without losing the ECH fields. Nil in the
@@ -160,7 +172,7 @@ func newECHTransport(upstream *url.URL, echConfigList []byte, logf func(string, 
 		active:                -1,
 	}
 	t.mu.Lock()
-	t.rt = t.newTransportLocked(echConfigList)
+	t.rts = t.newTransportPoolLocked(echConfigList)
 	t.mu.Unlock()
 	return t
 }
@@ -225,6 +237,34 @@ func (t *echTransport) newTransportLocked(list []byte) *http.Transport {
 		}
 	}
 	return tr
+}
+
+// transportShards is how many independent transports are kept. Each can hold its
+// own HTTP/2 connection per address, so a single connection stalling only takes
+// down the requests assigned to that shard.
+const transportShards = 3
+
+// newTransportPoolLocked builds the shard pool for the given ECHConfigList. The
+// caller must hold t.mu.
+func (t *echTransport) newTransportPoolLocked(list []byte) []*http.Transport {
+	n := transportShards
+	if n < 1 {
+		n = 1
+	}
+	out := make([]*http.Transport, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, t.newTransportLocked(list))
+	}
+	return out
+}
+
+// closeIdlePools closes idle connections on every old shard and drops the slice.
+func closeIdlePools(pool []*http.Transport) {
+	for _, rt := range pool {
+		if rt != nil {
+			rt.CloseIdleConnections()
+		}
+	}
 }
 
 // countH2Error records HTTP/2 level failures. These never surface as a request
@@ -832,14 +872,14 @@ func (t *echTransport) install(list []byte) bool {
 		t.mu.Unlock()
 		return false
 	}
-	old := t.rt
-	t.rt = t.newTransportLocked(list)
+	old := t.rts
+	t.rts = t.newTransportPoolLocked(list)
 	t.mu.Unlock()
 	t.trace.Instant(traceCatECH, "ech_install", map[string]any{"bytes": len(list)})
 
 	// Retire connections negotiated with the previous config so the new one takes
 	// effect; in-flight requests keep their existing connection.
-	old.CloseIdleConnections()
+	closeIdlePools(old)
 	return true
 }
 
@@ -851,11 +891,18 @@ func upstreamPort(u *url.URL) string {
 	return "443"
 }
 
+// RoundTrip sends the request through one of the transport shards. The starting
+// shard rotates per request, which spreads load without coordination and keeps
+// any single stuck connection from catching every request.
 func (t *echTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.mu.Lock()
-	rt := t.rt
+	pool := t.rts
 	t.mu.Unlock()
-	return rt.RoundTrip(req)
+	if len(pool) == 0 {
+		return nil, errors.New("anyech: no upstream transport available")
+	}
+	start := int(t.nextShard.Add(1)) % len(pool)
+	return pool[start].RoundTrip(req)
 }
 
 // Configure applies transport tuning values. It rebuilds the live transport so
@@ -908,12 +955,10 @@ func (t *echTransport) Configure(opts transportOptions) {
 	if opts.healthCheckTimeout > 0 {
 		t.healthCheckTimeout = opts.healthCheckTimeout
 	}
-	old := t.rt
-	t.rt = t.newTransportLocked(t.list)
+	old := t.rts
+	t.rts = t.newTransportPoolLocked(t.list)
 	t.mu.Unlock()
-	if old != nil {
-		old.CloseIdleConnections()
-	}
+	closeIdlePools(old)
 }
 
 type transportOptions struct {
@@ -944,11 +989,11 @@ type transportOptions struct {
 // by tests to inject a private root CA.
 func (t *echTransport) SetTLSBase(base *tls.Config) {
 	t.mu.Lock()
-	old := t.rt
+	old := t.rts
 	t.tlsBase = base
-	t.rt = t.newTransportLocked(t.list)
+	t.rts = t.newTransportPoolLocked(t.list)
 	t.mu.Unlock()
-	old.CloseIdleConnections()
+	closeIdlePools(old)
 }
 
 // ListAdopted reports whether the active ECH config differs from the one the
@@ -1084,14 +1129,12 @@ func (t *echTransport) stopConnRecycle() {
 // requests; no new request is routed onto them.
 func (t *echTransport) recycleTransport() {
 	t.mu.Lock()
-	old := t.rt
-	t.rt = t.newTransportLocked(t.list)
+	old := t.rts
+	t.rts = t.newTransportPoolLocked(t.list)
 	connections := t.connMaxLifetime
 	t.mu.Unlock()
 
-	if old != nil {
-		old.CloseIdleConnections()
-	}
+	closeIdlePools(old)
 	t.trace.Instant(traceCatUpstream, "conn_recycled", map[string]any{
 		"max_lifetime": durationString(connections),
 	})
@@ -1100,9 +1143,9 @@ func (t *echTransport) recycleTransport() {
 // CloseIdleConnections implements the interface ReverseProxy/net/http checks for.
 func (t *echTransport) CloseIdleConnections() {
 	t.mu.Lock()
-	rt := t.rt
+	pool := t.rts
 	t.mu.Unlock()
-	rt.CloseIdleConnections()
+	closeIdlePools(pool)
 }
 
 // activeConnectAddr returns the currently sticky upstream address, or "" when

@@ -426,7 +426,7 @@ written, and no response ever arrives. `http.Transport` only retires *idle*
 connections, so a busy HTTP/2 connection can be reused indefinitely and every
 request on it blocks until it times out.
 
-Three independent defences cover that:
+These defences cover that:
 
 | Setting | Catches |
 | --- | --- |
@@ -434,6 +434,14 @@ Three independent defences cover that:
 | `upstream-h2-write-byte-timeout` | A peer that accepts the connection but never drains what is written to it. |
 | `upstream-response-header-timeout` | An alive connection whose handler never produces a response. This is the per-request backstop: default 30s, so no request can wait forever. |
 | `upstream-conn-max-lifetime` | A connection that passes all the checks above but still misbehaves at the application layer. It is retired and replaced after 2 minutes by default. |
+
+Requests are also spread across three independent upstream transports. A trace
+showed that an HTTP/2 connection can stall at the stream level while its TCP
+connection and PING health check still look fine, and every request assigned to
+that connection then fails together. With three transports each holding its own
+connection, one such connection only affects about a third of the in-flight
+requests. The address selection state (sticky active address, cooldowns, EWMA)
+is shared across all of them, so failover still behaves the same.
 
 Ping failures are reported on stderr (`upstream HTTP/2 connection failed health
 check (...)`) and appear in the runtime trace as `h2_conn_error` events, so a

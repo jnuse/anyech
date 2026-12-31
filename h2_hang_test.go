@@ -231,10 +231,10 @@ func currentTransport(t *testing.T, rt *echTransport) *http.Transport {
 	t.Helper()
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	if rt.rt == nil {
-		t.Fatal("transport is nil")
+	if len(rt.rts) == 0 {
+		t.Fatal("transport pool is empty")
 	}
-	return rt.rt
+	return rt.rts[0]
 }
 
 // freezableProxy forwards TCP to a target and can stop forwarding on demand
