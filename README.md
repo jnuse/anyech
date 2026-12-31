@@ -190,8 +190,9 @@ Reload prints one line per changed setting saying whether it was applied, so you
 do not have to guess. A setting changed on the command line overrides the file and
 is reported as such.
 
-**Applied immediately** (the upstream side is rebuilt and new upstream
-connections use the new values):
+**Applied immediately** (the upstream side is rebuilt, and the inbound TLS
+settings are swapped in place, so new connections and handshakes use the new
+values):
 
 | Setting | |
 | --- | --- |
@@ -201,19 +202,17 @@ connections use the new values):
 | `ech-from-dns`, `ech-config-list`, `ech-dns-name`, `ech-refresh`, `doh` | the ECH config is re-fetched and re-validated as on startup |
 | `outer-sni`, `hpke-public-key` | |
 | `trusted-proxies` | affects new requests immediately |
+| `tls-cert`, `tls-key` | new handshakes are served the new certificate; existing connections keep theirs |
+| `sni-allow` | new handshakes are checked against the new list |
 
-**Requires a restart** — these are baked into the listener that is already
-running, so `reload` reports them and leaves the old value in place:
+**Requires a restart** — only one setting is left:
 
 | Setting | Why |
 | --- | --- |
-| `listen` | the socket is already bound |
-| `tls-cert`, `tls-key` | the listener's certificate is already loaded |
-| `sni-allow` | the SNI check runs inside the TLS handshake the listener already set up |
+| `listen` | the socket is already bound; changing it means closing and re-binding, which drops every open connection. Restart the process instead. |
 
-The unapplied change is *not* forgotten: every subsequent `reload` reports it
-again, so it cannot silently look like it took effect. Restart the process (not
-just `reload`) to apply these.
+The unapplied `listen` change is *not* forgotten: every subsequent `reload`
+reports it again, so it cannot silently look like it took effect.
 
 Example output for a port change plus one hot change:
 
@@ -224,9 +223,23 @@ anyech: reloaded: forwarding to https://example.com, upstream address 203.0.113.
 anyech: reload: done, but the settings above need a restart to take effect
 ```
 
-Note that hot reload affects *new* upstream connections. Requests already in
-flight keep the connection they hold, and idle connections negotiated with the
-old configuration are closed so they are re-established with the new one.
+Note that hot reload affects *new* connections. Requests already in flight keep
+the connection and certificate they hold; idle upstream connections negotiated
+with the old configuration are closed so they are re-established with the new one.
+
+A reload is all-or-nothing. If the new certificate cannot be loaded, or the new
+`upstream`/ECH configuration fails validation, nothing is applied: the error is
+reported, the previous configuration keeps serving, and no setting is logged as
+`applied` (a reload that fails must not leave you believing a change is live).
+
+Why `tls-cert` and `sni-allow` can be reloaded: `http.Server.ServeTLS` clones
+`srv.TLSConfig` and gives the clone to `tls.NewListener`, so assigning
+`srv.TLSConfig` during a reload would never reach the listener. anyech therefore
+keeps the certificate and the allow list in an immutable snapshot behind an atomic
+pointer, and returns the matching certificate from `GetConfigForClient`, which is
+invoked on every handshake. A reload swaps the pointer, and the next handshake
+sees a consistent certificate plus allow list — never half of one policy and half
+of another.
 
 ## Pinning the upstream address
 

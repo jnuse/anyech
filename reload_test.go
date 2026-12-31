@@ -80,14 +80,15 @@ func TestDiffConfigsClassifiesSettings(t *testing.T) {
 			wantApplied: []string{"ech-dns-name"},
 		},
 		{
-			name:        "tls-cert is restart-only",
+			// The inbound TLS policy is swapped in place, so these are hot.
+			name:        "tls-cert is hot",
 			mutate:      base + "tls-cert = c.pem\ntls-key = k.pem\n",
-			wantRestart: []string{"tls-cert", "tls-key"},
+			wantApplied: []string{"tls-cert", "tls-key"},
 		},
 		{
-			name:        "sni-allow is restart-only",
+			name:        "sni-allow is hot",
 			mutate:      base + "sni-allow = anyech.example\n",
-			wantRestart: []string{"sni-allow"},
+			wantApplied: []string{"sni-allow"},
 		},
 		{
 			name:        "trusted-proxies is hot",
@@ -145,23 +146,38 @@ func TestPinnedConfigKeepsRestartSettings(t *testing.T) {
 	}
 }
 
-// TestPinnedConfigCarriesTLSAndSNI ensures the other listener-bound settings are
-// pinned too, since a changed certificate or allow list silently doing nothing is
-// the same class of bug.
-func TestPinnedConfigCarriesTLSAndSNI(t *testing.T) {
+// TestPinnedConfigAdoptsInboundTLS is the counterpart to the test above: the
+// inbound TLS settings are reloadable now, so they must be taken from the new
+// config while `listen` alone stays pinned.
+func TestPinnedConfigAdoptsInboundTLS(t *testing.T) {
 	dir := t.TempDir()
 	oldCfg := parseFileConfig(t, writeConfig(t, dir, "upstream = https://a.example\nech-from-dns = true\n"))
 	newCfg := parseFileConfig(t, writeConfig(t, dir,
 		"upstream = https://a.example\nech-from-dns = true\ntls-cert = c.pem\ntls-key = k.pem\nsni-allow = new.example\n"))
 
 	live := pinnedConfig(oldCfg, newCfg)
-	if live.tlsCert != "" || live.tlsKey != "" {
-		t.Errorf("tls cert/key = %q/%q, want them unset (not applied)", live.tlsCert, live.tlsKey)
+	if live.tlsCert != "c.pem" || live.tlsKey != "k.pem" {
+		t.Errorf("tls cert/key = %q/%q, want c.pem/k.pem (applied)", live.tlsCert, live.tlsKey)
 	}
-	if len(live.sniAllow) != 0 {
-		t.Errorf("sniAllow = %v, want empty (not applied)", live.sniAllow)
+	if len(live.sniAllow) != 1 || live.sniAllow[0] != "new.example" {
+		t.Errorf("sniAllow = %v, want [new.example] (applied)", live.sniAllow)
 	}
-	if d := diffConfigs(live, newCfg); len(d.restart) != 3 {
-		t.Errorf("restart = %v, want tls-cert, tls-key and sni-allow", d.restart)
+	// Only the socket is still restart-bound.
+	if d := diffConfigs(live, newCfg); len(d.restart) != 0 {
+		t.Errorf("restart = %v, want none", d.restart)
+	}
+}
+
+// TestOnlyListenNeedsRestart pins the final contract: exactly one setting cannot
+// be reloaded.
+func TestOnlyListenNeedsRestart(t *testing.T) {
+	var restart []string
+	for _, s := range settingsForReload() {
+		if s.kind == settingRestart {
+			restart = append(restart, s.name)
+		}
+	}
+	if len(restart) != 1 || restart[0] != "listen" {
+		t.Fatalf("restart-only settings = %v, want exactly [listen]", restart)
 	}
 }

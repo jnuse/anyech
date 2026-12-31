@@ -14,8 +14,10 @@ import (
 // names it was not configured for, so it cannot be used as an open TLS terminator.
 func TestInboundTLSSNIAllowList(t *testing.T) {
 	cert, _ := selfSignedCert(t, "anyech.test")
-	in := &inboundTLS{cert: &cert}
-	in.allow = map[string]bool{"anyech.test": true}
+	in := newInboundTLSFromPolicy(&inboundPolicy{
+		cert:  &cert,
+		allow: map[string]bool{"anyech.test": true},
+	})
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -57,9 +59,11 @@ func TestInboundTLSSNIAllowList(t *testing.T) {
 // to accept an empty ServerName or "https://127.0.0.1" could never work.
 func TestInboundTLSAllowListWithIPAcceptsEmptySNI(t *testing.T) {
 	cert, _ := selfSignedCertNames(t, "localhost", "127.0.0.1")
-	in := &inboundTLS{cert: &cert}
-	in.allow = map[string]bool{"localhost": true, "127.0.0.1": true}
-	in.allowEmptySNI = true
+	in := newInboundTLSFromPolicy(&inboundPolicy{
+		cert:          &cert,
+		allow:         map[string]bool{"localhost": true, "127.0.0.1": true},
+		allowEmptySNI: true,
+	})
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	srv.TLS = in.config()
@@ -86,7 +90,7 @@ func TestInboundTLSAllowListWithIPAcceptsEmptySNI(t *testing.T) {
 // historical permissive behaviour.
 func TestInboundTLSNoAllowListAcceptsAny(t *testing.T) {
 	cert, _ := selfSignedCert(t, "anyech.test")
-	in := &inboundTLS{cert: &cert}
+	in := newInboundTLSFromPolicy(&inboundPolicy{cert: &cert})
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	srv.TLS = in.config()

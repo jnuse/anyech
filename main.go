@@ -220,6 +220,8 @@ func parseConfigFlags(args []string) (*config, *flag.FlagSet, error) {
 	cfg.tlsCert, cfg.tlsKey = tlsCertRes, tlsKeyRes
 
 	if v := pickStr(*sniAllow, fc.field(func(f *fileConfig) *string { return f.SNIAllow }), ""); v != "" {
+		// splitList returns an empty (non-nil) slice when the value holds only
+		// separators, which must fail rather than mean "allow everything".
 		cfg.sniAllow = splitList(v)
 	}
 	if v := pickStr(*trustedProxies, fc.field(func(f *fileConfig) *string { return f.TrustedProxies }), ""); v != "" {
@@ -295,7 +297,7 @@ func parseConfigFlags(args []string) (*config, *flag.FlagSet, error) {
 }
 
 func splitList(s string) []string {
-	var out []string
+	out := []string{}
 	for _, part := range strings.Split(s, ",") {
 		if part = strings.TrimSpace(part); part != "" {
 			out = append(out, part)
@@ -339,16 +341,19 @@ func run(cfg *config) error {
 		return err
 	}
 
+	var inbound *inboundTLS
 	if cfg.tlsCert != "" {
 		in, err := newInboundTLS(cfg.tlsCert, cfg.tlsKey, cfg.sniAllow)
 		if err != nil {
 			ln.Close()
 			return err
 		}
+		inbound = in
 		srv.TLSConfig = in.config()
 		// Handing the listener to ServeTLS (rather than wrapping it ourselves)
 		// is what lets net/http install its HTTP/2 support; it clones TLSConfig
-		// and adds "h2" to NextProtos.
+		// and adds "h2" to NextProtos. That clone is why a reload cannot assign
+		// srv.TLSConfig and instead swaps the policy behind it.
 		log.Printf("listening on %s (https), forwarding to %s with mandatory ECH", ln.Addr(), cfg.upstream.Redacted())
 	} else {
 		log.Printf("listening on %s (http), forwarding to %s with mandatory ECH", ln.Addr(), cfg.upstream.Redacted())
@@ -391,7 +396,7 @@ func run(cfg *config) error {
 	// listener keeps running so existing connections are not dropped; only new
 	// upstream connections pick up the change. Settings that would require
 	// rebinding the listener are reported as needing a restart.
-	state := &runtimeState{transport: transport, handler: handler, cfg: cfg}
+	state := &runtimeState{transport: transport, handler: handler, cfg: cfg, inbound: inbound}
 	reloadCh := watchReload()
 
 	errCh := make(chan error, 1)

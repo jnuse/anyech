@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -33,15 +34,18 @@ type setting struct {
 // forgotten by reload: it either gets a diff entry here or it is invisible.
 func settingsForReload() []setting {
 	return []setting{
-		// Listener-bound: these cannot change without rebinding the socket or
-		// rebuilding the TLS config the listener already handed out.
+		// Listener-bound: the socket cannot change without rebinding it.
 		{name: "listen", kind: settingRestart, reason: "the listening socket is already bound",
 			get: func(c *config) any { return c.listen }},
-		{name: "tls-cert", kind: settingRestart, reason: "the listener's certificate is already loaded",
+
+		// The inbound TLS settings are swapped in place: the listener keeps its
+		// socket, and the certificate and allow list are published atomically for
+		// the next handshake (see inboundTLS.Reload).
+		{name: "tls-cert", kind: settingHot,
 			get: func(c *config) any { return c.tlsCert }},
-		{name: "tls-key", kind: settingRestart, reason: "the listener's certificate is already loaded",
+		{name: "tls-key", kind: settingHot,
 			get: func(c *config) any { return c.tlsKey }},
-		{name: "sni-allow", kind: settingRestart, reason: "the inbound SNI check runs inside the TLS handshake the listener already set up",
+		{name: "sni-allow", kind: settingHot,
 			get: func(c *config) any { return c.sniAllow }},
 
 		// Everything below is rebuilt from scratch on reload.
@@ -80,6 +84,11 @@ type configDiff struct {
 	applied []string // hot settings that were changed and are now live
 	restart []string // restart-only settings that changed and were NOT applied
 	notes   []string // human-readable lines explaining what happened
+}
+
+// hasApplied reports whether the named setting was changed and applied.
+func (d configDiff) hasApplied(name string) bool {
+	return slices.Contains(d.applied, name)
 }
 
 func diffConfigs(old, new *config) configDiff {
@@ -141,13 +150,12 @@ func pinnedConfig(cur, new *config) *config {
 		switch s.name {
 		case "listen":
 			out.listen = cur.listen
-		case "tls-cert":
-			out.tlsCert = cur.tlsCert
-		case "tls-key":
-			out.tlsKey = cur.tlsKey
-		case "sni-allow":
-			out.sniAllow = cur.sniAllow
 		}
 	}
 	return &out
+}
+
+// removeSetting returns names without the given setting.
+func removeSetting(names []string, drop string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == drop })
 }

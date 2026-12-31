@@ -12,15 +12,18 @@ import (
 
 // runtimeState is the part of the running server that "anyech reload" swaps out.
 //
-// The listener is deliberately outside it. Rebinding a port would drop every open
-// connection, so settings that are baked into the listener (the listening
-// address, the certificate, the inbound SNI allow list) cannot be applied by a
-// reload at all. They are reported as needing a restart, and the live config
-// keeps their old values so the report is not lost (see pinnedConfig).
+// The listening socket is deliberately outside it: rebinding a port would drop
+// every open connection, so `listen` is the one setting a reload refuses. The
+// inbound TLS policy *is* reloadable: it is published atomically for the next
+// handshake without touching the socket (see inboundTLS.Reload).
 type runtimeState struct {
 	transport *echTransport
 	handler   *httputil.ReverseProxy
 	cfg       *config
+
+	// inbound is nil when the listener is plain HTTP; then no inbound TLS
+	// settings can change either.
+	inbound *inboundTLS
 }
 
 // errNeedsRestart marks a reload that parsed fine but changed only settings the
@@ -52,16 +55,25 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 	}
 
 	diff := diffConfigs(rs.cfg, newCfg)
-	for _, note := range diff.notes {
-		log.Printf("%s", note)
-	}
 	// Nothing hot changed: rebuild nothing, keep the live listener and config.
 	if len(diff.applied) == 0 {
+		for _, note := range diff.notes {
+			log.Printf("%s", note)
+		}
 		if len(diff.restart) > 0 {
 			return errNeedsRestart
 		}
 		log.Printf("reload: no changes")
 		return nil
+	}
+
+	// A listener that terminates TLS is required for these to mean anything.
+	if rs.inbound == nil {
+		for _, name := range []string{"tls-cert", "tls-key", "sni-allow"} {
+			if diff.hasApplied(name) {
+				return fmt.Errorf("%s changed but the inbound listener is plain HTTP; restart with -tls-cert to terminate TLS", name)
+			}
+		}
 	}
 
 	source := newCfg.echConfigList
@@ -75,6 +87,23 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 	echConfigList, err := buildECHConfigList(source, newCfg.overrides)
 	if err != nil {
 		return err
+	}
+
+	// Apply the inbound TLS change before the upstream side. A certificate or
+	// allow list that cannot be loaded aborts the whole reload, leaving the
+	// previous configuration serving; this must not happen after the proxy has
+	// already been swapped.
+	//
+	// The "changed, applied" lines are logged only once every step has succeeded:
+	// reporting a setting as applied and then failing would leave the operator
+	// believing a change took effect.
+	if rs.inbound != nil && (diff.hasApplied("tls-cert") || diff.hasApplied("tls-key") || diff.hasApplied("sni-allow")) {
+		if err := rs.inbound.Reload(newCfg.tlsCert, newCfg.tlsKey, newCfg.sniAllow); err != nil {
+			return fmt.Errorf("reload inbound TLS: %w", err)
+		}
+		// The certificate and key are reported separately but applied as one unit;
+		// announcing "tls-key applied" after "tls-cert applied" is noise.
+		diff.applied = removeSetting(diff.applied, "tls-key")
 	}
 
 	// Build the replacement before touching the live state, so a bad config
@@ -98,6 +127,11 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 
 	if oldTransport != nil {
 		oldTransport.CloseIdleConnections()
+	}
+
+	// Everything succeeded: now say what changed.
+	for _, note := range diff.notes {
+		log.Printf("%s", note)
 	}
 
 	log.Printf("reloaded: forwarding to %s, upstream address %s (via %s)",
