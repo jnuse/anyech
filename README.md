@@ -435,6 +435,13 @@ These defences cover that:
 | `upstream-response-header-timeout` | An alive connection whose handler never produces a response. This is the per-request backstop: default 30s, so no request can wait forever. |
 | `upstream-conn-max-lifetime` | A connection that passes all the checks above but still misbehaves at the application layer. It is retired and replaced after 2 minutes by default. |
 
+Requests that are safe to replay are retried once on a different transport when a
+connection-level fault occurs (`http2: client connection lost`, or a response
+header timeout). A DoH query is a POST with `Content-Type: application/dns-message`,
+which is idempotent — the same question yields the same answer and the upstream
+performs no side effect — so it is buffered (up to 64 KiB) and retried. Ordinary
+POST requests are never retried.
+
 Requests are also spread across three independent upstream transports. A trace
 showed that an HTTP/2 connection can stall at the stream level while its TCP
 connection and PING health check still look fine, and every request assigned to

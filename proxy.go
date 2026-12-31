@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -891,18 +892,176 @@ func upstreamPort(u *url.URL) string {
 	return "443"
 }
 
+// maxReplayBody is the largest request body that may be buffered for a retry.
+// DoH queries are far smaller than this (a DNS message is bounded by 64KiB), so
+// buffering them costs nothing while a large upload is never held in memory.
+const maxReplayBody = 64 << 10
+
 // RoundTrip sends the request through one of the transport shards. The starting
 // shard rotates per request, which spreads load without coordination and keeps
 // any single stuck connection from catching every request.
+//
+// When a request is safe to replay and the attempt fails because of a connection
+// level fault (a stalled or closed HTTP/2 connection), the request is retried
+// once on a different shard. Without this a single stalled connection turns
+// every DoH query landing on it into a browser-visible name-resolution failure,
+// even though the query itself is idempotent and a fresh connection would have
+// answered it.
 func (t *echTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Buffer a replayable body once, before the first attempt can consume it.
+	first := req
+	if t.canReplay(req) {
+		var err error
+		first, err = t.bufferForReplay(req)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	t.mu.Lock()
 	pool := t.rts
 	t.mu.Unlock()
 	if len(pool) == 0 {
 		return nil, errors.New("anyech: no upstream transport available")
 	}
+
 	start := int(t.nextShard.Add(1)) % len(pool)
-	return pool[start].RoundTrip(req)
+	resp, err := pool[start].RoundTrip(first)
+	if err == nil || !isRetryableError(err) {
+		return resp, err
+	}
+
+	retryReq, ok := replayCopy(first)
+	if !ok {
+		return resp, err
+	}
+
+	t.trace.Instant(traceCatUpstream, "request_retry", map[string]any{
+		"method": req.Method,
+		"path":   req.URL.RequestURI(),
+		"err":    err.Error(),
+	})
+	t.logf("upstream %s %s failed on a bad connection (%v); retrying once", req.Method, req.URL.Path, err)
+
+	// Move to a different shard so the retry cannot land on the same stalled
+	// connection that just failed.
+	next := (start + 1) % len(pool)
+	resp2, err2 := pool[next].RoundTrip(retryReq)
+	if err2 != nil {
+		t.trace.Instant(traceCatUpstream, "request_retry_failed", map[string]any{
+			"method": req.Method, "path": req.URL.RequestURI(), "err": err2.Error(),
+		})
+		return resp2, err2
+	}
+	t.trace.Instant(traceCatUpstream, "request_retry_ok", map[string]any{
+		"method": req.Method, "path": req.URL.RequestURI(),
+	})
+	return resp2, nil
+}
+
+// replayCopy builds a second request from the first one, with a fresh body if
+// the request has one. It reports false when the body cannot be supplied again,
+// in which case the caller must surface the original error instead of resending
+// a truncated body.
+func replayCopy(first *http.Request) (*http.Request, bool) {
+	if first.Body == nil || first.Body == http.NoBody || first.ContentLength == 0 {
+		return first.Clone(first.Context()), true
+	}
+	if first.GetBody == nil {
+		return nil, false
+	}
+	body, err := first.GetBody()
+	if err != nil {
+		return nil, false
+	}
+	clone := first.Clone(first.Context())
+	clone.Body = body
+	return clone, true
+}
+
+// isRetryableError reports whether err is a connection-level failure where the
+// request never reached a healthy response path, so replaying it is safe.
+func isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "http2: client connection lost") ||
+		strings.Contains(msg, "http2: timeout awaiting response headers") ||
+		strings.Contains(msg, "http2: no cached connection")
+}
+
+// canReplay reports whether this request is safe to replay: the method must be
+// idempotent, and the body absent, small enough to buffer, or already replayable.
+func (t *echTransport) canReplay(req *http.Request) bool {
+	switch req.Method {
+	case http.MethodGet, http.MethodHead:
+		// Idempotent by definition.
+	case http.MethodPost:
+		// A DoH query is a POST whose body is a DNS message. Resending it is
+		// harmless: the same question yields the same answer and the upstream
+		// performs no side effect.
+		if !isDoHRequest(req) {
+			return false
+		}
+	default:
+		return false
+	}
+	if req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0 {
+		return true
+	}
+	// A declared length above the buffer limit is never replayed, so a large
+	// upload is never read into memory just to be resent.
+	if req.ContentLength > maxReplayBody {
+		return false
+	}
+	return req.GetBody != nil || req.ContentLength > 0 || req.Body != nil
+}
+
+// isDoHRequest reports whether the request carries a DNS wire message.
+func isDoHRequest(req *http.Request) bool {
+	ct := req.Header.Get("Content-Type")
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	return ct == "application/dns-message"
+}
+
+// bufferForReplay reads a small request body into memory and attaches a GetBody
+// that yields a fresh reader each time, so the request can be sent again after a
+// connection-level failure. Requests that already have GetBody, or have no body,
+// are returned unchanged.
+func (t *echTransport) bufferForReplay(req *http.Request) (*http.Request, error) {
+	if req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0 || req.GetBody != nil {
+		return req, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(req.Body, maxReplayBody+1))
+	if err != nil {
+		req.Body.Close()
+		return nil, err
+	}
+	if len(data) > maxReplayBody {
+		// Larger than we are willing to buffer. Put the bytes we already read
+		// back in front of the rest of the body so the upload still reaches the
+		// upstream intact, just without replayability. Truncating here would
+		// silently corrupt the request.
+		req.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(data), req.Body), req.Body}
+		return req, nil
+	}
+	req.Body.Close()
+	req.Body = io.NopCloser(bytes.NewReader(data))
+	req.ContentLength = int64(len(data))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+	return req, nil
 }
 
 // Configure applies transport tuning values. It rebuilds the live transport so
