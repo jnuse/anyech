@@ -288,7 +288,7 @@ func (t *echTransport) dialTLS(ctx context.Context, network, addr string) (net.C
 			case r := <-results:
 				if r.err == nil {
 					t.setActiveAddr(r.idx)
-					t.logf("upstream address %s won dial race (duration=%s, attempts=%d)", r.addr, time.Since(start).Round(time.Millisecond), len(order))
+					t.logf("upstream address %s won dial race (duration=%s, candidates=%d)", r.addr, time.Since(start).Round(time.Millisecond), len(order))
 					finish()
 					return r.conn, nil
 				}
