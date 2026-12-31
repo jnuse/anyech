@@ -210,3 +210,15 @@ Get-Content .\anyech-trace-*.jsonl | Set-Content .\trace.jsonl
 
 记录文件不会无限增长：单个文件默认 64MB 后切片，保留 5 个切片，更旧的自动
 删除。凭据类请求头（`authorization`、`cookie` 等）始终写成 `<redacted>`。
+
+## 连接假死的自动恢复
+
+如果某个上游地址的 HTTP/2 连接还连着但不再回应，anyech 会自动处理：
+
+- `upstream-h2-ping-interval`（默认 15s）：这么久没收到任何帧就发 PING
+- `upstream-h2-ping-timeout`（默认 15s）：PING 没有回应就关闭连接，请求改走新连接
+- `upstream-h2-write-byte-timeout`（默认 10s）：写不进数据就关闭连接
+- `upstream-response-header-timeout`（默认 30s）：请求已发出但迟迟没有响应头就超时
+- `upstream-conn-max-lifetime`（默认 10m）：连接最长复用时间，到期自动换新连接
+
+这些都写在 `anyech.conf` 里即可，改完 `anyech.exe reload` 生效。

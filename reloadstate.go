@@ -172,6 +172,7 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 	oldTransport := rs.transport
 	rs.transport = newTransport
 	newTransport.startHealthChecks(context.Background())
+	newTransport.startConnRecycle(context.Background())
 	rs.handler = newHandler
 	// Store a config that describes what is actually running: hot changes as
 	// parsed, restart-only settings as they still are. Without the pinning, the
@@ -182,6 +183,7 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 
 	if oldTransport != nil {
 		oldTransport.stopHealthChecks()
+		oldTransport.stopConnRecycle()
 		oldTransport.CloseIdleConnections()
 	}
 

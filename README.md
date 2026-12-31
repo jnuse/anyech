@@ -59,6 +59,8 @@ actually publishes.
   breaks; then the next one is tried, wrapping around the list. Failed addresses
   are temporarily deprioritized (never permanently blacklisted), and backups are
   started only on failure or after an adaptive hedge delay.
+- **Connection health checks.** HTTP/2 connections are probed with PING, so a
+  peer that silently stops answering cannot keep a dead connection in rotation.
 - **Inbound TLS termination.** Optional, with a strict SNI allow list and
   HTTP/2 support — for the two-hop shape where a browser talks plain HTTPS to
   anyech.
@@ -178,7 +180,7 @@ annotated Chinese reference.
 | `shutdown-timeout` | Graceful shutdown timeout (default `15s`). |
 | `upstream-dial-timeout` | Per-address TCP connect timeout (default `10s`). |
 | `upstream-tls-handshake-timeout` | Upstream TLS handshake timeout (default `10s`). |
-| `upstream-response-header-timeout` | Wait for upstream response headers (default `0`, disabled). |
+| `upstream-response-header-timeout` | How long to wait for response headers after the request is written (default `30s`; `0` disables). This bounds a request whose upstream never answers. |
 | `upstream-idle-conn-timeout` | Upstream idle connection timeout (default `90s`). |
 | `upstream-max-idle-conns` | Upstream `MaxIdleConns` (default `100`). |
 | `upstream-max-idle-conns-per-host` | Upstream `MaxIdleConnsPerHost` (default `16`). |
@@ -188,6 +190,10 @@ annotated Chinese reference.
 | `upstream-server-name` | Override the upstream TLS `ServerName`/SNI used for verification (default: upstream host). |
 | `upstream-failover-cooldown` | Base cooldown for a failed address (default `30s`; `0` disables cooldown, failures still advance the sticky address). |
 | `upstream-failover-max-cooldown` | Maximum exponential backoff cooldown for repeated failures (default `10m`). |
+| `upstream-h2-ping-interval` | How long an HTTP/2 connection may go without receiving a frame before a PING health check is sent (default `15s`; `0` disables it). |
+| `upstream-h2-ping-timeout` | How long to wait for the PING ack before closing the connection (default `15s`). |
+| `upstream-h2-write-byte-timeout` | Close an HTTP/2 connection when bytes cannot be written to it (default `10s`). |
+| `upstream-conn-max-lifetime` | Retire and replace an upstream connection after this long, even if busy (default `10m`; `0` disables). |
 | `trace-log` | Enables the continuous trace file (default `false`). |
 | `trace-log-dir` | Trace directory; empty means next to the executable. |
 | `trace-log-max-size`, `trace-log-max-files` | Size limit per file and how many rotated slices to keep (default `64MB`, `5`). |
@@ -315,6 +321,7 @@ values:
 | Upstream/DoH timeout and connection-pool settings | New upstream connections/DoH requests use the new values. |
 | `upstream-failover-cooldown`, `upstream-failover-max-cooldown`, `upstream-dial-hedge` | New dials use the new failover policy. |
 | `health-check-enabled`, `health-check-interval`, `health-check-timeout` | Background health probes restart with the new settings. |
+| `upstream-h2-ping-interval`, `upstream-h2-ping-timeout`, `upstream-h2-write-byte-timeout`, `upstream-conn-max-lifetime` | New connections and the recycling loop use the new values. |
 | `trace-log`, `trace-log-dir`, `trace-log-max-size`, `trace-log-max-files`, `trace-log-flush-interval`, `trace-log-headers`, `trace-log-categories` | Tracing starts, stops or is reconfigured; the current file is kept unless the directory changes. |
 
 **Requires a restart** — listener/HTTP-server construction settings:
@@ -410,6 +417,27 @@ every address on every connection:
 
 TLS still verifies the certificate against the real upstream name, so pinning
 cannot weaken authentication.
+
+### Connection-level health
+
+Address failover only helps when a *dial* fails. A different failure mode is an
+already-established connection that stops working: TCP stays open, the request is
+written, and no response ever arrives. `http.Transport` only retires *idle*
+connections, so a busy HTTP/2 connection can be reused indefinitely and every
+request on it blocks until it times out.
+
+Three independent defences cover that:
+
+| Setting | Catches |
+| --- | --- |
+| `upstream-h2-ping-interval` / `upstream-h2-ping-timeout` | A peer that stops answering at the packet level (frozen edge node, blackholed path). The client sends HTTP/2 PING frames and closes the connection when the ack does not arrive. |
+| `upstream-h2-write-byte-timeout` | A peer that accepts the connection but never drains what is written to it. |
+| `upstream-response-header-timeout` | An alive connection whose handler never produces a response. This is the per-request backstop: default 30s, so no request can wait forever. |
+| `upstream-conn-max-lifetime` | A connection that passes all the checks above but still misbehaves at the application layer. It is retired and replaced after 10 minutes by default. |
+
+Ping failures are reported on stderr (`upstream HTTP/2 connection failed health
+check (...)`) and appear in the runtime trace as `h2_conn_error` events, so a
+connection dying underneath the proxy is never invisible.
 
 ## Runtime tracing
 

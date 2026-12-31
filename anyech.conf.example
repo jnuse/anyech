@@ -178,10 +178,11 @@ upstream = https://example.com
 # [热重载]
 # upstream-tls-handshake-timeout = 10s
 
-# 等待上游响应头的超时，默认 0（不限制）。
-# 适合用来限制慢上游，但注意长轮询/流式接口不要设太小。
+# 等待上游响应头的超时，默认 30s。
+# 设为 0 表示不限制（不推荐：上游不回响应头时请求会一直挂着）。
+# 长轮询/流式接口请按实际情况调大。
 # [热重载]
-# upstream-response-header-timeout = 0s
+# upstream-response-header-timeout = 30s
 
 # 上游空闲连接超时，默认 90s。
 # [热重载]
@@ -239,6 +240,34 @@ upstream = https://example.com
 # health-check-enabled = false
 # health-check-interval = 30s
 # health-check-timeout = 5s
+
+
+# ---------------------------------------------------------------------------
+# 上游 HTTP/2 连接健康检查
+# ---------------------------------------------------------------------------
+# Go 的 Transport 只回收「空闲」连接，一条正在跑请求的 HTTP/2 连接会被无限复用。
+# 如果上游某个边缘节点停止响应（TCP 还 ESTABLISHED 但不再回任何帧），
+# 所有后续请求都会挂在这条连接上，直到各自超时。
+#
+# 开启 PING 健康检查后：连接在 upsteam-h2-ping-interval 内收不到任何帧就发 PING，
+# 在 upsteam-h2-ping-timeout 内收不到 PONG 就关闭连接，请求会立刻改走新连接。
+#
+# 多长时间没收到帧就发 PING；0 表示禁用 PING 健康检查（不推荐）。
+# [热重载]
+# upstream-h2-ping-interval = 15s
+
+# 发出 PING 后等多久没有 PONG 就关闭连接。
+# [热重载]
+# upstream-h2-ping-timeout = 15s
+
+# 连接多久写不进数据就关闭（对端收包但不消费的情况）。
+# [热重载]
+# upstream-h2-write-byte-timeout = 10s
+
+# 上游连接最长存活时间，到期后后台换一条新连接，避免一条「能过 PING 但应用层
+# 有问题」的连接被长期复用。0 表示不主动回收。
+# [热重载]
+# upstream-conn-max-lifetime = 10m
 
 # ---------------------------------------------------------------------------
 # 详细运行记录（tracing）

@@ -60,6 +60,24 @@ type echTransport struct {
 	healthCheckInterval   time.Duration
 	healthCheckTimeout    time.Duration
 
+	// h2PingInterval is how long an HTTP/2 connection may go without receiving
+	// any frame before a PING health check is sent. h2PingTimeout is how long to
+	// wait for the PING ack before the connection is closed. Together they are
+	// what stops a connection whose peer silently stopped responding from being
+	// reused forever (see TestDeadH2ConnectionIsClosedByPing).
+	h2PingInterval time.Duration
+	h2PingTimeout  time.Duration
+	// h2WriteByteTimeout closes an HTTP/2 connection when bytes cannot be
+	// written to it, which catches a peer that accepts data but never drains it.
+	h2WriteByteTimeout time.Duration
+
+	// connMaxLifetime is how long an upstream connection may be reused before it
+	// is retired in the background. Standard library transports only retire idle
+	// connections, so a busy connection can live forever; capping its lifetime
+	// bounds how long a subtly broken path (one that still answers pings but
+	// misbehaves at the application layer) can affect traffic. 0 disables it.
+	connMaxLifetime time.Duration
+
 	mu      sync.Mutex
 	list    []byte      // current serialized ECHConfigList
 	tlsConf *tls.Config // built from list; immutable once installed
@@ -102,6 +120,9 @@ type echTransport struct {
 	// any). It is replaced when health-check settings change on reload.
 	healthStop context.CancelFunc
 
+	// recycleStop is the cancel function of the connection-recycling loop.
+	recycleStop context.CancelFunc
+
 	// hostsPaths are the hosts files consulted before falling back to DNS.
 	hostsPaths []string
 
@@ -132,6 +153,10 @@ func newECHTransport(upstream *url.URL, echConfigList []byte, logf func(string, 
 		dialHedge:             500 * time.Millisecond,
 		healthCheckInterval:   30 * time.Second,
 		healthCheckTimeout:    5 * time.Second,
+		h2PingInterval:        defaultUpstreamH2PingInterval,
+		h2PingTimeout:         defaultUpstreamH2PingTimeout,
+		h2WriteByteTimeout:    defaultUpstreamH2WriteByteTimeout,
+		connMaxLifetime:       defaultUpstreamConnMaxLifetime,
 		active:                -1,
 	}
 	t.mu.Lock()
@@ -170,7 +195,14 @@ func (t *echTransport) newTransportLocked(list []byte) *http.Transport {
 		return nil
 	}
 	t.tlsConf = cfg
-	return &http.Transport{
+
+	// HTTP/2 needs explicit health checking. MaxIdleConnsPerHost and
+	// IdleConnTimeout only retire *idle* connections, so an h2 connection with
+	// requests in flight is reused indefinitely even after the peer stops
+	// responding. Without SendPingTimeout the client never probes, every request
+	// on that connection blocks until its own deadline, and a single stuck
+	// upstream connection can stall the whole proxy.
+	tr := &http.Transport{
 		// Proxy is deliberately nil: an intermediary would see the upstream
 		// address anyway, which defeats the point of ECH.
 		Proxy:                 nil,
@@ -183,6 +215,28 @@ func (t *echTransport) newTransportLocked(list []byte) *http.Transport {
 		TLSHandshakeTimeout:   t.tlsHandshakeTimeout,
 		DialTLSContext:        t.dialTLS,
 		TLSClientConfig:       t.tlsConf,
+	}
+	if t.http2 {
+		tr.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout:  t.h2PingInterval,
+			PingTimeout:      t.h2PingTimeout,
+			WriteByteTimeout: t.h2WriteByteTimeout,
+			CountError:       t.countH2Error,
+		}
+	}
+	return tr
+}
+
+// countH2Error records HTTP/2 level failures. These never surface as a request
+// error (the ping check closes the connection underneath in-flight requests), so
+// without this counter a connection silently dying is invisible.
+func (t *echTransport) countH2Error(errType string) {
+	switch errType {
+	case "conn_close_lost_ping", "timeout_reading_response_header", "timeout_waiting_for_continue_response":
+		t.trace.Instant(traceCatUpstream, "h2_conn_error", map[string]any{"error": errType})
+		t.logf("upstream HTTP/2 connection failed health check (%s); closing it", errType)
+	default:
+		t.trace.Instant(traceCatUpstream, "h2_error", map[string]any{"error": errType})
 	}
 }
 
@@ -837,6 +891,16 @@ func (t *echTransport) Configure(opts transportOptions) {
 		t.failoverMaxCooldown = opts.failoverMaxCooldown
 	}
 	t.dialHedge = opts.dialHedge
+	if opts.h2PingInterval > 0 {
+		t.h2PingInterval = opts.h2PingInterval
+	}
+	if opts.h2PingTimeout > 0 {
+		t.h2PingTimeout = opts.h2PingTimeout
+	}
+	if opts.h2WriteByteTimeout > 0 {
+		t.h2WriteByteTimeout = opts.h2WriteByteTimeout
+	}
+	t.connMaxLifetime = opts.connMaxLifetime
 	t.healthCheckEnabled = opts.healthCheckEnabled
 	if opts.healthCheckInterval > 0 {
 		t.healthCheckInterval = opts.healthCheckInterval
@@ -866,6 +930,10 @@ type transportOptions struct {
 	failoverCooldown      time.Duration
 	failoverMaxCooldown   time.Duration
 	dialHedge             time.Duration
+	h2PingInterval        time.Duration
+	h2PingTimeout         time.Duration
+	h2WriteByteTimeout    time.Duration
+	connMaxLifetime       time.Duration
 	healthCheckEnabled    bool
 	healthCheckInterval   time.Duration
 	healthCheckTimeout    time.Duration
@@ -967,6 +1035,66 @@ func (t *echTransport) probeAllAddrs(parent context.Context, timeout time.Durati
 			t.recordAddrFailure(i, addr, err)
 		}()
 	}
+}
+
+// startConnRecycle periodically swaps in a fresh transport so no upstream
+// connection lives past connMaxLifetime. Go's Transport has no connection
+// lifetime knob: CloseIdleConnections only retires idle ones, and a busy HTTP/2
+// connection can stay alive indefinitely. Swapping the transport is the only way
+// to force busy connections to be replaced; in-flight requests finish on the old
+// transport, whose idle connections are closed once it is retired.
+func (t *echTransport) startConnRecycle(parent context.Context) {
+	t.stopConnRecycle()
+	if t.connMaxLifetime <= 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	t.mu.Lock()
+	t.recycleStop = cancel
+	interval := t.connMaxLifetime
+	t.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				t.recycleTransport()
+			}
+		}
+	}()
+}
+
+// stopConnRecycle stops the connection-recycling loop if running.
+func (t *echTransport) stopConnRecycle() {
+	t.mu.Lock()
+	stop := t.recycleStop
+	t.recycleStop = nil
+	t.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
+// recycleTransport replaces the live transport with a fresh one built from the
+// same configuration, retiring the old one. Existing connections finish their
+// requests; no new request is routed onto them.
+func (t *echTransport) recycleTransport() {
+	t.mu.Lock()
+	old := t.rt
+	t.rt = t.newTransportLocked(t.list)
+	connections := t.connMaxLifetime
+	t.mu.Unlock()
+
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+	t.trace.Instant(traceCatUpstream, "conn_recycled", map[string]any{
+		"max_lifetime": durationString(connections),
+	})
 }
 
 // CloseIdleConnections implements the interface ReverseProxy/net/http checks for.

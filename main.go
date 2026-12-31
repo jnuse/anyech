@@ -77,6 +77,10 @@ type config struct {
 	upstreamFailoverCooldown      time.Duration
 	upstreamFailoverMaxCooldown   time.Duration
 	upstreamDialHedge             time.Duration
+	upstreamH2PingInterval        time.Duration
+	upstreamH2PingTimeout         time.Duration
+	upstreamH2WriteByteTimeout    time.Duration
+	upstreamConnMaxLifetime       time.Duration
 	healthCheckEnabled            bool
 	healthCheckInterval           time.Duration
 	healthCheckTimeout            time.Duration
@@ -92,16 +96,20 @@ type config struct {
 }
 
 const (
-	defaultTLSMinVersion                 = "1.3"
-	defaultReadHeaderTimeout             = 15 * time.Second
-	defaultReadTimeout                   = 0
-	defaultWriteTimeout                  = 0
-	defaultIdleTimeout                   = 120 * time.Second
-	defaultMaxHeaderBytes                = 1 << 20
-	defaultShutdownTimeout               = 15 * time.Second
-	defaultUpstreamDialTimeout           = 10 * time.Second
-	defaultUpstreamTLSHandshakeTimeout   = 10 * time.Second
-	defaultUpstreamResponseHeaderTimeout = 0
+	defaultTLSMinVersion               = "1.3"
+	defaultReadHeaderTimeout           = 15 * time.Second
+	defaultReadTimeout                 = 0
+	defaultWriteTimeout                = 0
+	defaultIdleTimeout                 = 120 * time.Second
+	defaultMaxHeaderBytes              = 1 << 20
+	defaultShutdownTimeout             = 15 * time.Second
+	defaultUpstreamDialTimeout         = 10 * time.Second
+	defaultUpstreamTLSHandshakeTimeout = 10 * time.Second
+	// A non-zero default is a safety net: with 0, a request that reaches the
+	// upstream but never gets a response headers frame blocks forever (or until
+	// the client gives up), pinning a stream and a goroutine. 30s is well above
+	// any healthy first-byte latency and well below a user's patience.
+	defaultUpstreamResponseHeaderTimeout = 30 * time.Second
 	defaultUpstreamIdleConnTimeout       = 90 * time.Second
 	defaultUpstreamMaxIdleConns          = 100
 	defaultUpstreamMaxIdleConnsPerHost   = 16
@@ -110,16 +118,23 @@ const (
 	defaultUpstreamFailoverCooldown      = 30 * time.Second
 	defaultUpstreamFailoverMaxCooldown   = 10 * time.Minute
 	defaultUpstreamDialHedge             = 500 * time.Millisecond
-	defaultHealthCheckEnabled            = false
-	defaultHealthCheckInterval           = 30 * time.Second
-	defaultHealthCheckTimeout            = 5 * time.Second
-	defaultTraceLogEnabled               = false
-	defaultTraceLogHeaders               = false
-	defaultTraceLogCategories            = "all"
-	defaultDohTimeout                    = 10 * time.Second
-	defaultDohMaxIdleConns               = 4
-	defaultDohIdleConnTimeout            = 60 * time.Second
-	defaultDohTLSHandshakeTimeout        = 10 * time.Second
+	defaultUpstreamH2PingInterval        = 15 * time.Second
+	defaultUpstreamH2PingTimeout         = 15 * time.Second
+	defaultUpstreamH2WriteByteTimeout    = 10 * time.Second
+	// Retire an upstream connection after 10 minutes even if it is busy, so a
+	// path that passes pings but misbehaves at the application layer cannot hold
+	// traffic forever. 0 disables.
+	defaultUpstreamConnMaxLifetime = 10 * time.Minute
+	defaultHealthCheckEnabled      = false
+	defaultHealthCheckInterval     = 30 * time.Second
+	defaultHealthCheckTimeout      = 5 * time.Second
+	defaultTraceLogEnabled         = false
+	defaultTraceLogHeaders         = false
+	defaultTraceLogCategories      = "all"
+	defaultDohTimeout              = 10 * time.Second
+	defaultDohMaxIdleConns         = 4
+	defaultDohIdleConnTimeout      = 60 * time.Second
+	defaultDohTLSHandshakeTimeout  = 10 * time.Second
 )
 
 func main() {
@@ -334,6 +349,10 @@ func configFromFile(fc *fileConfig, path string) (*config, error) {
 	cfg.upstreamFailoverCooldown = dur(fc.UpstreamFailoverCooldown, defaultUpstreamFailoverCooldown)
 	cfg.upstreamFailoverMaxCooldown = dur(fc.UpstreamFailoverMaxCooldown, defaultUpstreamFailoverMaxCooldown)
 	cfg.upstreamDialHedge = dur(fc.UpstreamDialHedge, defaultUpstreamDialHedge)
+	cfg.upstreamH2PingInterval = dur(fc.UpstreamH2PingInterval, defaultUpstreamH2PingInterval)
+	cfg.upstreamH2PingTimeout = dur(fc.UpstreamH2PingTimeout, defaultUpstreamH2PingTimeout)
+	cfg.upstreamH2WriteByteTimeout = dur(fc.UpstreamH2WriteByteTimeout, defaultUpstreamH2WriteByteTimeout)
+	cfg.upstreamConnMaxLifetime = dur(fc.UpstreamConnMaxLifetime, defaultUpstreamConnMaxLifetime)
 	cfg.healthCheckEnabled = boolean(fc.HealthCheckEnabled, defaultHealthCheckEnabled)
 	cfg.healthCheckInterval = dur(fc.HealthCheckInterval, defaultHealthCheckInterval)
 	cfg.healthCheckTimeout = dur(fc.HealthCheckTimeout, defaultHealthCheckTimeout)
@@ -491,6 +510,18 @@ func validateNumericSettings(c *config) error {
 	if c.upstreamDialHedge < 0 {
 		return errors.New("upstream-dial-hedge must not be negative")
 	}
+	if c.upstreamH2PingInterval < 0 {
+		return errors.New("upstream-h2-ping-interval must not be negative (0 disables the health check)")
+	}
+	if c.upstreamH2PingTimeout <= 0 {
+		return errors.New("upstream-h2-ping-timeout must be positive")
+	}
+	if c.upstreamH2WriteByteTimeout < 0 {
+		return errors.New("upstream-h2-write-byte-timeout must not be negative")
+	}
+	if c.upstreamConnMaxLifetime < 0 {
+		return errors.New("upstream-conn-max-lifetime must not be negative")
+	}
 	if c.healthCheckInterval <= 0 {
 		return errors.New("health-check-interval must be positive")
 	}
@@ -549,6 +580,10 @@ func (c *config) transportOptions() transportOptions {
 		failoverCooldown:      c.upstreamFailoverCooldown,
 		failoverMaxCooldown:   c.upstreamFailoverMaxCooldown,
 		dialHedge:             c.upstreamDialHedge,
+		h2PingInterval:        c.upstreamH2PingInterval,
+		h2PingTimeout:         c.upstreamH2PingTimeout,
+		h2WriteByteTimeout:    c.upstreamH2WriteByteTimeout,
+		connMaxLifetime:       c.upstreamConnMaxLifetime,
 		healthCheckEnabled:    c.healthCheckEnabled,
 		healthCheckInterval:   c.healthCheckInterval,
 		healthCheckTimeout:    c.healthCheckTimeout,
@@ -704,6 +739,7 @@ func run(cfg *config) error {
 		go refreshECHConfigs(ctx, cfg, transport)
 	}
 	transport.startHealthChecks(ctx)
+	transport.startConnRecycle(ctx)
 
 	// reloads rebuilds the upstream-side state from the config file. The inbound
 	// listener keeps running so existing connections are not dropped; only new
@@ -743,6 +779,7 @@ func run(cfg *config) error {
 			}
 			cancel()
 			state.transport.stopHealthChecks()
+			state.transport.stopConnRecycle()
 			state.transport.CloseIdleConnections()
 			state.tracer().Instant(traceCatLifecycle, "shutdown_done", nil)
 			return nil

@@ -60,6 +60,10 @@ type fileConfig struct {
 	UpstreamFailoverCooldown      *time.Duration
 	UpstreamFailoverMaxCooldown   *time.Duration
 	UpstreamDialHedge             *time.Duration
+	UpstreamH2PingInterval        *time.Duration
+	UpstreamH2PingTimeout         *time.Duration
+	UpstreamH2WriteByteTimeout    *time.Duration
+	UpstreamConnMaxLifetime       *time.Duration
 
 	// Health checking.
 	HealthCheckEnabled  *bool
@@ -241,6 +245,14 @@ func (fc *fileConfig) set(key, val string) error {
 	case "upstream-dial-stagger":
 		// Backwards-compatible alias for the old fixed-stagger key.
 		return duration(&fc.UpstreamDialHedge)
+	case "upstream-h2-ping-interval":
+		return duration(&fc.UpstreamH2PingInterval)
+	case "upstream-h2-ping-timeout":
+		return duration(&fc.UpstreamH2PingTimeout)
+	case "upstream-h2-write-byte-timeout":
+		return duration(&fc.UpstreamH2WriteByteTimeout)
+	case "upstream-conn-max-lifetime":
+		return duration(&fc.UpstreamConnMaxLifetime)
 	case "health-check-enabled":
 		return boolean(&fc.HealthCheckEnabled)
 	case "health-check-interval":
