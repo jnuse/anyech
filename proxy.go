@@ -54,6 +54,12 @@ type echTransport struct {
 	// plaintext DNS even though ECH hides it from the TLS handshake.
 	connectAddrs []string
 
+	// active is the index into connectAddrs that last completed a handshake. New
+	// connections start there and walk forward only when it fails, so a working
+	// address keeps being used until it breaks, and a broken one costs a single
+	// attempt instead of one on every connection. -1 means "start at the top".
+	active int
+
 	// hostsPaths are the hosts files consulted before falling back to DNS.
 	hostsPaths []string
 
@@ -66,6 +72,7 @@ func newECHTransport(upstream *url.URL, echConfigList []byte, logf func(string, 
 		upstream: upstream,
 		logf:     logf,
 		dialer:   &net.Dialer{Timeout: upstreamDialTimeout, KeepAlive: 30 * time.Second},
+		active:   -1,
 	}
 	t.mu.Lock()
 	t.rt = t.newTransportLocked(echConfigList)
@@ -126,14 +133,23 @@ func (t *echTransport) dialTLS(ctx context.Context, network, addr string) (net.C
 		addrs = []string{addr}
 	}
 
-	// tryAddrs walks the address list. It stops early only for an ECH rejection,
-	// which is a property of the config rather than of the address, and returns
-	// that error so the caller can adopt the server's retry config.
+	// tryAddrs walks the address list in sticky round-robin order: it begins at
+	// the address that last worked and advances one step per failure, wrapping
+	// around at the end. So [1 2 3] stays on 1 until it breaks, moves to 2, then
+	// 3, then back to 1. Each address is attempted at most once per dial, so a
+	// full round of dead addresses fails the request instead of hanging it.
+	//
+	// It stops early only for an ECH rejection, which is a property of the config
+	// rather than of the address, and returns that error so the caller can adopt
+	// the server's retry config.
 	tryAddrs := func() (net.Conn, error) {
+		order := t.addrOrder(len(addrs))
 		var lastErr error
-		for _, a := range addrs {
+		for i, idx := range order {
+			a := addrs[idx]
 			conn, err := t.dialAndHandshake(ctx, network, a)
 			if err == nil {
+				t.setActiveAddr(idx)
 				return conn, nil
 			}
 			lastErr = err
@@ -144,7 +160,7 @@ func (t *echTransport) dialTLS(ctx context.Context, network, addr string) (net.C
 			}
 			// Any other failure is specific to this address, so a pinned
 			// multi-address hosts entry degrades gracefully instead of failing.
-			if len(addrs) > 1 {
+			if i < len(order)-1 {
 				t.logf("upstream address %s failed: %v; trying next", a, err)
 			}
 		}
@@ -174,6 +190,40 @@ func (t *echTransport) dialTLS(ctx context.Context, network, addr string) (net.C
 	// Retry once with the adopted config. A second rejection is final: looping
 	// would just spin against an upstream that keeps refusing us.
 	return tryAddrs()
+}
+
+// addrOrder returns the indices to attempt, in order, for this dial: starting at
+// the sticky active address and wrapping around. Every address appears exactly
+// once, so an all-dead round terminates instead of looping.
+func (t *echTransport) addrOrder(n int) []int {
+	order := make([]int, n)
+	start := t.activeAddr(n)
+	for i := range order {
+		order[i] = (start + i) % n
+	}
+	return order
+}
+
+// activeAddr returns the index into a connectAddrs-shaped list of length n that
+// should be tried first, falling back to the top when no address has worked yet
+// or the list is not a pinned one.
+func (t *echTransport) activeAddr(n int) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.connectAddrs) != n || t.active < 0 || t.active >= n {
+		return 0
+	}
+	return t.active
+}
+
+// setActiveAddr remembers the address that just completed a handshake, so the
+// next connection reuses it instead of restarting at the top of the list.
+func (t *echTransport) setActiveAddr(idx int) {
+	t.mu.Lock()
+	if idx >= 0 && idx < len(t.connectAddrs) {
+		t.active = idx
+	}
+	t.mu.Unlock()
 }
 
 // dialAndHandshake opens a TCP connection and completes a TLS handshake that must

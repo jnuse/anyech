@@ -44,13 +44,22 @@ type config struct {
 	dohURL        string // DNS-over-HTTPS resolver endpoint
 	echDNSName    string // name whose HTTPS record is queried
 	echRefresh    time.Duration
-	showVersion   bool // print the version and exit
+	// Bytes are deliberately not stored: -ech-config-list/-hpke-public-key are
+	// startup inputs, and a reload re-reading them would change what the ECH
+	// config means in ways nothing else here tracks.
+	echListRaw  string
+	hpkeKeyRaw  string
+	showVersion bool // print the version and exit
 
 	// Inbound TLS termination.
 	tlsCert        string
 	tlsKey         string
 	sniAllow       []string
 	trustedProxies []*net.IPNet
+
+	// file holds the raw config-file values, so reload can tell whether a
+	// setting was changed in the file or pinned by a flag (flags win).
+	file *fileConfig
 }
 
 func main() {
@@ -86,6 +95,13 @@ func main() {
 }
 
 func parseConfig(args []string) (*config, error) {
+	cfg, _, err := parseConfigFlags(args)
+	return cfg, err
+}
+
+// parseConfigFlags is parseConfig plus the parsed flag set. Reload uses the flag
+// set to rebuild the argument list it replays when re-reading the config file.
+func parseConfigFlags(args []string) (*config, *flag.FlagSet, error) {
 	fs := flag.NewFlagSet("anyech", flag.ContinueOnError)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "anyech: reverse proxy with mandatory Encrypted Client Hello.\n\n")
@@ -117,13 +133,13 @@ func parseConfig(args []string) (*config, error) {
 	showVersion := fs.Bool("version", false, "print the version and exit")
 
 	if err := fs.Parse(args); err != nil {
-		return nil, err
+		return nil, fs, err
 	}
 	if extra := fs.Args(); len(extra) > 0 {
-		return nil, fmt.Errorf("unexpected arguments: %s", strings.Join(extra, " "))
+		return nil, fs, fmt.Errorf("unexpected arguments: %s", strings.Join(extra, " "))
 	}
 	if *showVersion {
-		return &config{showVersion: true}, nil
+		return &config{showVersion: true}, fs, nil
 	}
 
 	// Load the config file first so flags can override it. An explicitly named
@@ -137,10 +153,11 @@ func parseConfig(args []string) (*config, error) {
 	if path != "" {
 		loaded, err := loadConfigFile(path)
 		if err != nil {
-			if *configPath == "" && errors.Is(err, os.ErrNotExist) {
-				// Optional default file vanished between checks; ignore.
-			} else {
-				return nil, fmt.Errorf("load config file: %w", err)
+			// Only a missing *default* file is tolerated. An explicitly named
+			// file, or any other error, must stop startup: silently ignoring it
+			// would run with values the user did not ask for.
+			if !(errors.Is(err, os.ErrNotExist) && *configPath == "") {
+				return nil, fs, fmt.Errorf("load config file: %w", err)
 			}
 		} else {
 			fc = loaded
@@ -161,17 +178,17 @@ func parseConfig(args []string) (*config, error) {
 
 	upstreamRes := pickStr(*upstreamStr, fc.field(func(f *fileConfig) *string { return f.Upstream }), "")
 	if upstreamRes == "" {
-		return nil, errors.New("-upstream is required")
+		return nil, fs, errors.New("-upstream is required")
 	}
 	u, err := url.Parse(upstreamRes)
 	if err != nil {
-		return nil, fmt.Errorf("invalid -upstream: %w", err)
+		return nil, fs, fmt.Errorf("invalid -upstream: %w", err)
 	}
 	if u.Scheme != "https" {
-		return nil, fmt.Errorf("-upstream must use https (ECH requires TLS), got %q", u.Scheme)
+		return nil, fs, fmt.Errorf("-upstream must use https (ECH requires TLS), got %q", u.Scheme)
 	}
 	if u.Hostname() == "" {
-		return nil, errors.New("-upstream must include a host")
+		return nil, fs, errors.New("-upstream must include a host")
 	}
 
 	cfg := &config{
@@ -185,12 +202,12 @@ func parseConfig(args []string) (*config, error) {
 		hostsPaths: defaultHostsPaths(),
 	}
 	if cfg.upstreamPath != "" && !strings.HasPrefix(cfg.upstreamPath, "/") {
-		return nil, fmt.Errorf("-upstream-path must start with /, got %q", cfg.upstreamPath)
+		return nil, fs, fmt.Errorf("-upstream-path must start with /, got %q", cfg.upstreamPath)
 	}
 	if cfg.upstreamAddr != "" {
 		addr, err := validateUpstreamAddr(cfg.upstreamAddr)
 		if err != nil {
-			return nil, fmt.Errorf("-upstream-addr: %w", err)
+			return nil, fs, fmt.Errorf("-upstream-addr: %w", err)
 		}
 		cfg.upstreamAddr = addr
 	}
@@ -198,7 +215,7 @@ func parseConfig(args []string) (*config, error) {
 	tlsCertRes := pickStr(*tlsCert, fc.field(func(f *fileConfig) *string { return f.TLSCert }), "")
 	tlsKeyRes := pickStr(*tlsKey, fc.field(func(f *fileConfig) *string { return f.TLSKey }), "")
 	if (tlsCertRes == "") != (tlsKeyRes == "") {
-		return nil, errors.New("-tls-cert and -tls-key must be given together")
+		return nil, fs, errors.New("-tls-cert and -tls-key must be given together")
 	}
 	cfg.tlsCert, cfg.tlsKey = tlsCertRes, tlsKeyRes
 
@@ -208,30 +225,32 @@ func parseConfig(args []string) (*config, error) {
 	if v := pickStr(*trustedProxies, fc.field(func(f *fileConfig) *string { return f.TrustedProxies }), ""); v != "" {
 		nets, err := parseTrustedProxies(v)
 		if err != nil {
-			return nil, fmt.Errorf("-trusted-proxies: %w", err)
+			return nil, fs, fmt.Errorf("-trusted-proxies: %w", err)
 		}
 		cfg.trustedProxies = nets
 	}
 
 	if v := pickStr(*echListStr, fc.field(func(f *fileConfig) *string { return f.EchConfigList }), ""); v != "" {
+		cfg.echListRaw = v
 		raw, err := decodeBase64(v)
 		if err != nil {
-			return nil, fmt.Errorf("invalid -ech-config-list: %w", err)
+			return nil, fs, fmt.Errorf("invalid -ech-config-list: %w", err)
 		}
 		list, err := parseECHConfigList(raw)
 		if err != nil {
-			return nil, fmt.Errorf("invalid -ech-config-list: %w", err)
+			return nil, fs, fmt.Errorf("invalid -ech-config-list: %w", err)
 		}
 		if len(list) == 0 {
-			return nil, errors.New("-ech-config-list contains no supported ECH configs")
+			return nil, fs, errors.New("-ech-config-list contains no supported ECH configs")
 		}
 		cfg.echConfigList = list
 	}
 
 	if v := pickStr(*hpkeKeyStr, fc.field(func(f *fileConfig) *string { return f.HpkePublicKey }), ""); v != "" {
+		cfg.hpkeKeyRaw = v
 		key, err := decodeBase64(v)
 		if err != nil {
-			return nil, fmt.Errorf("invalid -hpke-public-key: %w", err)
+			return nil, fs, fmt.Errorf("invalid -hpke-public-key: %w", err)
 		}
 		cfg.overrides.publicKey = key
 	}
@@ -244,15 +263,15 @@ func parseConfig(args []string) (*config, error) {
 	}
 
 	if echRefreshRes != 0 && !fetchFromDNSRes {
-		return nil, errors.New("-ech-refresh requires -ech-from-dns")
+		return nil, fs, errors.New("-ech-refresh requires -ech-from-dns")
 	}
 	if fetchFromDNSRes {
 		if cfg.echConfigList != nil {
-			return nil, errors.New("-ech-from-dns cannot be combined with -ech-config-list")
+			return nil, fs, errors.New("-ech-from-dns cannot be combined with -ech-config-list")
 		}
 		dohU, err := url.Parse(dohRes)
 		if err != nil || dohU.Scheme != "https" {
-			return nil, fmt.Errorf("-doh must be an https URL, got %q", dohRes)
+			return nil, fs, fmt.Errorf("-doh must be an https URL, got %q", dohRes)
 		}
 		cfg.fetchFromDNS = true
 		cfg.dohURL = dohRes
@@ -266,12 +285,13 @@ func parseConfig(args []string) (*config, error) {
 	// Without a config list or DNS fetch, synthesizing a config from scratch
 	// needs both the key and the outer SNI; surface that before binding.
 	if !cfg.fetchFromDNS && cfg.echConfigList == nil && cfg.overrides.empty() {
-		return nil, errors.New("no ECH configuration: provide -ech-from-dns, -ech-config-list, or -outer-sni and -hpke-public-key")
+		return nil, fs, errors.New("no ECH configuration: provide -ech-from-dns, -ech-config-list, or -outer-sni and -hpke-public-key")
 	}
 
 	cfg.configPath = path
 	cfg.origArgs = args
-	return cfg, nil
+	cfg.file = fc
+	return cfg, fs, nil
 }
 
 func splitList(s string) []string {
@@ -400,7 +420,13 @@ func run(cfg *config) error {
 			state.transport.CloseIdleConnections()
 			return nil
 		case <-reloadCh:
-			if err := state.reload(srv); err != nil {
+			switch err := state.reload(srv); {
+			case err == nil:
+			case errors.Is(err, errNeedsRestart):
+				// The hot settings were applied; only listener-bound ones were
+				// refused, and reload already logged which and why.
+				log.Printf("reload: done, but the settings above need a restart to take effect")
+			default:
 				log.Printf("reload failed, keeping previous configuration: %v", err)
 			}
 		}

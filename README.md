@@ -181,9 +181,52 @@ anyech reload
 ```
 
 A PID file (`anyech.pid`) next to the executable lets `reload` find the running
-process. Reload reads the same config file and command line; settings that would
-require rebinding the listener (`listen`, `tls-cert`, `tls-key`) are reported and
-need a restart. A config that fails to load leaves the running server untouched.
+process. Reload reads the same config file and command line. A config that fails
+to load leaves the running server untouched.
+
+### What can be reloaded
+
+Reload prints one line per changed setting saying whether it was applied, so you
+do not have to guess. A setting changed on the command line overrides the file and
+is reported as such.
+
+**Applied immediately** (the upstream side is rebuilt and new upstream
+connections use the new values):
+
+| Setting | |
+| --- | --- |
+| `upstream` | also re-resolves its address |
+| `upstream-path` | |
+| `upstream-addr` | |
+| `ech-from-dns`, `ech-config-list`, `ech-dns-name`, `ech-refresh`, `doh` | the ECH config is re-fetched and re-validated as on startup |
+| `outer-sni`, `hpke-public-key` | |
+| `trusted-proxies` | affects new requests immediately |
+
+**Requires a restart** — these are baked into the listener that is already
+running, so `reload` reports them and leaves the old value in place:
+
+| Setting | Why |
+| --- | --- |
+| `listen` | the socket is already bound |
+| `tls-cert`, `tls-key` | the listener's certificate is already loaded |
+| `sni-allow` | the SNI check runs inside the TLS handshake the listener already set up |
+
+The unapplied change is *not* forgotten: every subsequent `reload` reports it
+again, so it cannot silently look like it took effect. Restart the process (not
+just `reload`) to apply these.
+
+Example output for a port change plus one hot change:
+
+```
+anyech: listen changed ("127.0.0.1:8080" -> "127.0.0.1:9090") but was NOT applied: the listening socket is already bound; restart anyech
+anyech: upstream-path changed (<unset> -> "/dns-query"), applied
+anyech: reloaded: forwarding to https://example.com, upstream address 203.0.113.1:443 (via hosts file)
+anyech: reload: done, but the settings above need a restart to take effect
+```
+
+Note that hot reload affects *new* upstream connections. Requests already in
+flight keep the connection they hold, and idle connections negotiated with the
+old configuration are closed so they are re-established with the new one.
 
 ## Pinning the upstream address
 
@@ -206,12 +249,20 @@ anyech: upstream address 203.0.113.1:443, 198.51.100.2:443, [2001:db8::3]:443 (r
 ```
 
 A name may map to several addresses; all of them are kept and tried in order,
-IPv4 before IPv6. If one address is unreachable the next is tried, so a
-multi-homed hosts entry gives failover rather than a single point of failure:
+IPv4 before IPv6. The address that last worked is reused for every following
+connection, so a healthy address costs no extra attempts. When it fails the next
+one is tried, and after the last one the list wraps around:
 
 ```
 anyech: upstream address 203.0.113.1:443 failed: dial tcp ...: i/o timeout; trying next
 ```
+
+With `203.0.113.1, 198.51.100.2, 2001:db8::3` the sequence is therefore 1 → 1 →
+1 ... until 1 breaks, then 2 → 2 → 2 ... until it breaks, then 3, then back to
+1. A recovered address is picked up again on the next round: no restart and no
+manual reset. Each address is attempted at most once per connection, so an
+upstream whose addresses are all down fails the request instead of hanging on
+one attempt per address in a loop.
 
 TLS still verifies the certificate against the real upstream name, so pinning
 cannot weaken authentication.
