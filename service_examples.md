@@ -3,27 +3,25 @@
 anyech 的配置文件固定为**可执行文件同目录**下的 `anyech.conf`。
 下面以 WinSW 为例，把 anyech 注册成 Windows 服务。
 
-## 目录准备
+## 目录与打包
 
-假设目录结构为：
+发布包里直接带上 WinSW，和 `anyech.exe` 放在同一目录，不需要用户另外下载：
 
 ```text
-C:\anyech\
+anyech\
   anyech.exe
   anyech.conf
   anyech.conf.example
-  anyech-service.exe        # WinSW（可重命名为任意服务名）
-  anyech-service.xml        # 与 exe 同名的 WinSW 配置
+  anyech-service.exe        # WinSW，打包时一并放入
+  anyech-service.xml        # WinSW 配置，与 exe 同名（%BASE%）
+  setup-cert.ps1
+  setup-service.ps1         # 一键安装/卸载/启停服务
+  mkcert.exe
+  README.md
 ```
 
-WinSW 下载：<https://github.com/winsw/winsw/releases>
-
-> 注意：WinSW 的可执行文件和配置文件必须同名，例如
-> `anyech-service.exe` 对应 `anyech-service.xml`。
-
-## WinSW 配置
-
-创建 `C:\anyech\anyech-service.xml`：
+`anyech-service.xml` 使用 WinSW 支持的 `%BASE%` 变量，因此整个目录可以放在任意
+路径下，不需要把 `C:\anyech` 写死：
 
 ```xml
 <service>
@@ -31,14 +29,13 @@ WinSW 下载：<https://github.com/winsw/winsw/releases>
   <name>anyech</name>
   <description>anyech mandatory-ECH reverse proxy</description>
 
-  <executable>C:\anyech\anyech.exe</executable>
-  <workingdirectory>C:\anyech</workingdirectory>
+  <executable>%BASE%\anyech.exe</executable>
+  <workingdirectory>%BASE%</workingdirectory>
 
-  <!-- 让 anyech reload 能找到同目录的 anyech.pid / anyech.pid.reload -->
+  <!-- anyech reload 使用同目录的 anyech.pid / anyech.pid.reload -->
   <stoptimeout>15 sec</stoptimeout>
   <startmode>Automatic</startmode>
 
-  <!-- 日志 -->
   <log mode="roll-by-size">
     <sizeThreshold>10485760</sizeThreshold>
     <keepFiles>5</keepFiles>
@@ -48,36 +45,40 @@ WinSW 下载：<https://github.com/winsw/winsw/releases>
 </service>
 ```
 
-如果使用 WinSW v2，`<log>` 写法相同；若你的版本要求旧字段名，可参考对应
-版本的 WinSW 文档。
-
 ## 安装、启动、重载
 
-在**管理员** PowerShell 或 CMD 中执行：
+**以管理员身份**打开 PowerShell，进入程序目录后直接运行自带脚本：
 
 ```powershell
-cd C:\anyech
+cd <anyech目录>
 
-# 安装服务
-.\anyech-service.exe install
-
-# 启动
-.\anyech-service.exe start
+# 安装并启动（默认）
+.\setup-service.ps1
 
 # 查看状态
+.\setup-service.ps1 status
+
+# 停止 / 启动 / 重启 / 卸载
+.\setup-service.ps1 stop
+.\setup-service.ps1 start
+.\setup-service.ps1 restart
+.\setup-service.ps1 uninstall
+```
+
+也可以直接使用 WinSW：
+
+```powershell
+.\anyech-service.exe install
+.\anyech-service.exe start
 .\anyech-service.exe status
-
-# 停止
 .\anyech-service.exe stop
-
-# 卸载
 .\anyech-service.exe uninstall
 ```
 
-修改 `C:\anyech\anyech.conf` 后，热重载（不中断已有连接）：
+修改 `anyech.conf` 后，热重载（不中断已有连接）：
 
 ```powershell
-C:\anyech\anyech.exe reload
+.\anyech.exe reload
 ```
 
 也可以通过 Windows 服务管理器重启整个服务（用于 `listen` 或 HTTP Server
@@ -90,7 +91,7 @@ Restart-Service anyech
 ## 权限与目录
 
 anyech 使用可执行文件同目录下的 `anyech.pid` 和 `anyech.pid.reload` 实现
-`anyech reload`。服务运行账户必须对 `C:\anyech` 有写权限，否则启动时会打印：
+`anyech reload`。服务运行账户必须对程序目录有写权限，否则启动时会打印：
 
 ```text
 warning: cannot write anyech.pid, 'anyech reload' will not work: ...
@@ -105,7 +106,7 @@ warning: cannot write anyech.pid, 'anyech reload' will not work: ...
 正在运行的服务）：
 
 ```powershell
-C:\anyech\anyech.exe check
+.\anyech.exe check
 ```
 
-通过后再执行 `C:\anyech\anyech.exe reload` 或 `Restart-Service anyech`。
+通过后再执行 `.\anyech.exe reload` 或 `Restart-Service anyech`。

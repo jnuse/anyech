@@ -14,7 +14,10 @@
 | `anyech.conf` | 配置，**使用前必须改 `upstream`** |
 | `anyech.conf.example` | 带中文注释的完整配置参考 |
 | `setup-cert.ps1` | 证书生成 / 安装信任 / 卸载，三合一 |
+| `setup-service.ps1` | Windows 服务安装 / 卸载 / 启停 / 状态 |
 | `mkcert.exe` | 本地 CA 工具（由 setup-cert.ps1 调用） |
+| `anyech-service.exe` | WinSW，用于注册 Windows 服务 |
+| `anyech-service.xml` | WinSW 服务配置（`%BASE%`，随目录移动） |
 | `README.md` | 本文件 |
 | `service_examples.md` | WinSW Windows 服务集成示例 |
 
@@ -61,8 +64,15 @@ cd <本目录>
 anyech: listening on 127.0.0.1:8080 (https), forwarding to https://... with mandatory ECH
 ```
 
-如果希望注册为 Windows 服务，可使用 WinSW（见同目录的
-`service_examples.md`）。
+如果希望注册为 Windows 服务，**以管理员身份**运行：
+
+```powershell
+.\setup-service.ps1
+```
+
+它使用分发包自带的 `anyech-service.exe`（WinSW）和 `anyech-service.xml`
+（基于 `%BASE%`，随目录移动），无需额外下载或修改路径。详细说明见
+`service_examples.md`。
 
 ### 4. 配置浏览器
 

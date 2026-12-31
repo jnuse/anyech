@@ -1,0 +1,18 @@
+<service>
+  <id>anyech</id>
+  <name>anyech</name>
+  <description>anyech mandatory-ECH reverse proxy</description>
+
+  <executable>%BASE%\anyech.exe</executable>
+  <workingdirectory>%BASE%</workingdirectory>
+
+  <stoptimeout>15 sec</stoptimeout>
+  <startmode>Automatic</startmode>
+
+  <log mode="roll-by-size">
+    <sizeThreshold>10485760</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+
+  <onfailure action="restart" delay="5 sec"/>
+</service>
