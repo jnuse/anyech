@@ -121,10 +121,12 @@ const (
 	defaultUpstreamH2PingInterval        = 15 * time.Second
 	defaultUpstreamH2PingTimeout         = 15 * time.Second
 	defaultUpstreamH2WriteByteTimeout    = 10 * time.Second
-	// Retire an upstream connection after 10 minutes even if it is busy, so a
+	// Retire an upstream connection after 2 minutes even if it is busy, so a
 	// path that passes pings but misbehaves at the application layer cannot hold
-	// traffic forever. 0 disables.
-	defaultUpstreamConnMaxLifetime = 10 * time.Minute
+	// traffic forever. A trace showed long-lived HTTP/2 connections silently
+	// stop forwarding after a few minutes; retiring them early bounds how much
+	// traffic a dead connection can take down with it. 0 disables.
+	defaultUpstreamConnMaxLifetime = 2 * time.Minute
 	defaultHealthCheckEnabled      = false
 	defaultHealthCheckInterval     = 30 * time.Second
 	defaultHealthCheckTimeout      = 5 * time.Second

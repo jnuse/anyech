@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -619,5 +620,43 @@ func TestValidateConfigInputsChecksTraceDir(t *testing.T) {
 	}
 	if err := validateConfigInputs(cfg); err == nil {
 		t.Fatal("validation accepted an unusable trace directory")
+	}
+}
+
+// TestTraceRecordsProxyErrorCause checks that a failing request records the real
+// error, not just status=502. Without the cause a trace cannot distinguish a
+// header timeout from a dead connection.
+func TestTraceRecordsProxyErrorCause(t *testing.T) {
+	tr := newTestTracer(t, nil)
+	cfg := &config{upstream: mustURL(t, "https://upstream.example/")}
+	boom := errors.New("upstream connection lost")
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, boom
+	})
+	h := newProxyHandlerTraced(cfg, rt, func(string, ...any) {}, tr)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	events := closeAndRead(t, tr)
+	found := false
+	for _, ev := range events {
+		if ev.Name == "request" && ev.Ph == tracePhaseEnd {
+			found = true
+			if st, _ := ev.Args["status"].(float64); int(st) != http.StatusBadGateway {
+				t.Fatalf("status = %v, want 502", ev.Args["status"])
+			}
+			if ev.Args["err"] != boom.Error() {
+				t.Fatalf("err = %v, want %q", ev.Args["err"], boom.Error())
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no request end event")
 	}
 }

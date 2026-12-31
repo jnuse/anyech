@@ -451,3 +451,16 @@ func parseFileConfigMaybe(t *testing.T, path string) *config {
 	}
 	return cfg
 }
+
+// TestConnMaxLifetimeDefaultIsShort checks the shorter default that keeps a
+// silently dead connection from staying in rotation for long.
+func TestConnMaxLifetimeDefaultIsShort(t *testing.T) {
+	if defaultUpstreamConnMaxLifetime != 2*time.Minute {
+		t.Fatalf("default conn max lifetime = %s, want 2m", defaultUpstreamConnMaxLifetime)
+	}
+	path := writeConfig(t, t.TempDir(), "upstream = https://a.example\nech-config-list = "+testECHList(t)+"\n")
+	cfg := parseFileConfig(t, path)
+	if cfg.upstreamConnMaxLifetime != 2*time.Minute {
+		t.Fatalf("configured max lifetime = %s, want 2m", cfg.upstreamConnMaxLifetime)
+	}
+}

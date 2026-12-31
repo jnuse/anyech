@@ -193,7 +193,7 @@ annotated Chinese reference.
 | `upstream-h2-ping-interval` | How long an HTTP/2 connection may go without receiving a frame before a PING health check is sent (default `15s`; `0` disables it). |
 | `upstream-h2-ping-timeout` | How long to wait for the PING ack before closing the connection (default `15s`). |
 | `upstream-h2-write-byte-timeout` | Close an HTTP/2 connection when bytes cannot be written to it (default `10s`). |
-| `upstream-conn-max-lifetime` | Retire and replace an upstream connection after this long, even if busy (default `10m`; `0` disables). |
+| `upstream-conn-max-lifetime` | Retire and replace an upstream connection after this long, even if busy (default `2m`; `0` disables). |
 | `trace-log` | Enables the continuous trace file (default `false`). |
 | `trace-log-dir` | Trace directory; empty means next to the executable. |
 | `trace-log-max-size`, `trace-log-max-files` | Size limit per file and how many rotated slices to keep (default `64MB`, `5`). |
@@ -433,7 +433,7 @@ Three independent defences cover that:
 | `upstream-h2-ping-interval` / `upstream-h2-ping-timeout` | A peer that stops answering at the packet level (frozen edge node, blackholed path). The client sends HTTP/2 PING frames and closes the connection when the ack does not arrive. |
 | `upstream-h2-write-byte-timeout` | A peer that accepts the connection but never drains what is written to it. |
 | `upstream-response-header-timeout` | An alive connection whose handler never produces a response. This is the per-request backstop: default 30s, so no request can wait forever. |
-| `upstream-conn-max-lifetime` | A connection that passes all the checks above but still misbehaves at the application layer. It is retired and replaced after 10 minutes by default. |
+| `upstream-conn-max-lifetime` | A connection that passes all the checks above but still misbehaves at the application layer. It is retired and replaced after 2 minutes by default. |
 
 Ping failures are reported on stderr (`upstream HTTP/2 connection failed health
 check (...)`) and appear in the runtime trace as `h2_conn_error` events, so a
@@ -464,7 +464,7 @@ What is recorded:
 | Category | Events |
 | --- | --- |
 | `lifecycle` | Startup (with the resolved config), shutdown begin/done/forced, server stop, sampled runtime counters. |
-| `http` | One `request` begin/end per inbound request with status, TTFB, outcome; `first_byte`, `wrote_request`, client cancels. |
+| `http` | One `request` begin/end per inbound request with status, TTFB, outcome, and the upstream error text on failure (`err`); `first_byte`, `wrote_request`, client cancels. |
 | `upstream` | Address selection, `tcp_connect`, `tls_handshake` (version, ALPN, `ech`), hedge firing, race winner, per-address failure with the cooldown applied, and `get_conn`/`got_conn` (reused or new). |
 | `ech` | DoH fetches with timing and outcome, config installs, adopted retry configs. |
 | `reload` | Reload requested, applied, failed, or needing a restart, with the changed settings. |

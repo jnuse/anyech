@@ -219,6 +219,6 @@ Get-Content .\anyech-trace-*.jsonl | Set-Content .\trace.jsonl
 - `upstream-h2-ping-timeout`（默认 15s）：PING 没有回应就关闭连接，请求改走新连接
 - `upstream-h2-write-byte-timeout`（默认 10s）：写不进数据就关闭连接
 - `upstream-response-header-timeout`（默认 30s）：请求已发出但迟迟没有响应头就超时
-- `upstream-conn-max-lifetime`（默认 10m）：连接最长复用时间，到期自动换新连接
+- `upstream-conn-max-lifetime`（默认 2m）：连接最长复用时间，到期自动换新连接
 
 这些都写在 `anyech.conf` 里即可，改完 `anyech.exe reload` 生效。

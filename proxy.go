@@ -1188,6 +1188,9 @@ func newProxyHandlerTraced(cfg *config, rt http.RoundTripper, logger func(string
 				}
 				return
 			}
+			if box, _ := r.Context().Value(proxyErrKey).(*proxyErrBox); box != nil {
+				box.set(err)
+			}
 			logger("proxy error: %s %s: %v", r.Method, r.URL.Path, err)
 			http.Error(w, "anyech: upstream request failed", http.StatusBadGateway)
 		},
@@ -1277,6 +1280,9 @@ func newProxyHandlerTraced(cfg *config, rt http.RoundTripper, logger func(string
 		})
 		r = r.WithContext(trCtx)
 
+		box := &proxyErrBox{}
+		r = r.WithContext(context.WithValue(r.Context(), proxyErrKey, box))
+
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		rp.ServeHTTP(rec, r)
 
@@ -1292,6 +1298,11 @@ func newProxyHandlerTraced(cfg *config, rt http.RoundTripper, logger func(string
 			"canceled": canceled,
 			"upstream": upstream,
 		}
+		if err := box.get(); err != nil {
+			// Without this the trace only shows status=502 and the cause (header
+			// timeout, h2 connection lost, dial failure) is lost.
+			endArgs["err"] = err.Error()
+		}
 		if tr.IncludeHeaders() {
 			endArgs["resp_headers"] = redactHeaders(rec.Header())
 		}
@@ -1302,6 +1313,30 @@ func newProxyHandlerTraced(cfg *config, rt http.RoundTripper, logger func(string
 				r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond), upstream, canceled)
 		}
 	})
+}
+
+// proxyErrKey carries a mutable box into the request context so the reverse
+// proxy's ErrorHandler can report the failure to the trace's request end event.
+type proxyErrKeyType struct{}
+
+var proxyErrKey = proxyErrKeyType{}
+
+// proxyErrBox collects the upstream error for one request.
+type proxyErrBox struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (b *proxyErrBox) set(err error) {
+	b.mu.Lock()
+	b.err = err
+	b.mu.Unlock()
+}
+
+func (b *proxyErrBox) get() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err
 }
 
 // redactHeaders copies headers for the trace, masking the values that must never
