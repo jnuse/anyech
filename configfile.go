@@ -59,7 +59,7 @@ type fileConfig struct {
 	UpstreamServerName            *string
 	UpstreamFailoverCooldown      *time.Duration
 	UpstreamFailoverMaxCooldown   *time.Duration
-	UpstreamDialStagger           *time.Duration
+	UpstreamDialHedge             *time.Duration
 
 	// Health checking.
 	HealthCheckEnabled  *bool
@@ -227,8 +227,11 @@ func (fc *fileConfig) set(key, val string) error {
 		return duration(&fc.UpstreamFailoverCooldown)
 	case "upstream-failover-max-cooldown":
 		return duration(&fc.UpstreamFailoverMaxCooldown)
+	case "upstream-dial-hedge":
+		return duration(&fc.UpstreamDialHedge)
 	case "upstream-dial-stagger":
-		return duration(&fc.UpstreamDialStagger)
+		// Backwards-compatible alias for the old fixed-stagger key.
+		return duration(&fc.UpstreamDialHedge)
 	case "health-check-enabled":
 		return boolean(&fc.HealthCheckEnabled)
 	case "health-check-interval":

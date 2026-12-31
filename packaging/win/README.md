@@ -128,7 +128,7 @@ https://localhost:8080/dns-query
 | `ech-from-dns`、`ech-config-list`、`ech-dns-name`、`ech-refresh`、`doh` | ECH 配置会重新拉取并重新校验 |
 | `outer-sni`、`hpke-public-key` | |
 | `trusted-proxies` | |
-| `upstream-addrs`、`hosts-file`、`upstream-failover-cooldown`、`upstream-dial-stagger` | |
+| `upstream-addrs`、`hosts-file`、`upstream-failover-cooldown`、`upstream-dial-hedge` | |
 | 上游/DoH 超时与连接池参数 | 新建连接/查询使用新值 |
 
 `tls-cert`、`tls-key`、`sni-allow`、`tls-min-version` 也是**热生效**的：

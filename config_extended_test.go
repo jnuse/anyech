@@ -212,3 +212,17 @@ func TestValidateConfigInputsChecksTLSAndECH(t *testing.T) {
 		t.Fatal("expected validation to fail when ECH DNS is unreachable")
 	}
 }
+
+// TestDialHedgeLegacyAlias checks that the old upstream-dial-stagger key still
+// parses as the hedge setting.
+func TestDialHedgeLegacyAlias(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "anyech.conf")
+	if err := os.WriteFile(path, []byte("upstream = https://a.example\nech-from-dns = true\nupstream-dial-stagger = 750ms\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := parseFileConfig(t, path)
+	if cfg.upstreamDialHedge != 750*time.Millisecond {
+		t.Fatalf("upstreamDialHedge = %s, want 750ms", cfg.upstreamDialHedge)
+	}
+}

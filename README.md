@@ -56,8 +56,8 @@ actually publishes.
   name ECH is protecting.
 - **Sticky multi-address failover.** A working address stays in use until it
   breaks; then the next one is tried, wrapping around the list. Failed addresses
-  are temporarily deprioritized (never permanently blacklisted), and multiple
-  addresses are dialled in a staggered parallel race.
+  are temporarily deprioritized (never permanently blacklisted), and backups are
+  started only on failure or after an adaptive hedge delay.
 - **Inbound TLS termination.** Optional, with a strict SNI allow list and
   HTTP/2 support — for the two-hop shape where a browser talks plain HTTPS to
   anyech.
@@ -183,7 +183,7 @@ annotated Chinese reference.
 | `upstream-server-name` | Override the upstream TLS `ServerName`/SNI used for verification (default: upstream host). |
 | `upstream-failover-cooldown` | Base cooldown for a failed address (default `30s`; `0` disables cooldown, failures still advance the sticky address). |
 | `upstream-failover-max-cooldown` | Maximum exponential backoff cooldown for repeated failures (default `10m`). |
-| `upstream-dial-stagger` | Delay before starting the next address in the staggered parallel dial race (default `250ms`; `0` starts all addresses immediately). |
+| `upstream-dial-hedge` | Minimum delay before starting a backup address when the primary has not answered (default `500ms`; actual delay is `max(hedge, 2 × learned handshake time)`; `0` hedges immediately). `upstream-dial-stagger` is accepted as a legacy alias. |
 | `health-check-enabled` | Enable background probes for pinned upstream addresses (default `false`). |
 | `health-check-interval` | Interval between background probes (default `30s`). |
 | `health-check-timeout` | Timeout for each background probe (default `5s`). |
@@ -302,7 +302,7 @@ values:
 | `sni-allow` | New handshakes are checked against the new list. |
 | `access-log`, `shutdown-timeout` | |
 | Upstream/DoH timeout and connection-pool settings | New upstream connections/DoH requests use the new values. |
-| `upstream-failover-cooldown`, `upstream-failover-max-cooldown`, `upstream-dial-stagger` | New dials use the new failover policy. |
+| `upstream-failover-cooldown`, `upstream-failover-max-cooldown`, `upstream-dial-hedge` | New dials use the new failover policy. |
 | `health-check-enabled`, `health-check-interval`, `health-check-timeout` | Background health probes restart with the new settings. |
 
 **Requires a restart** — listener/HTTP-server construction settings:
@@ -381,11 +381,20 @@ state sooner. A recovered address is picked up again without a restart or manual
 reset. Each address is attempted at most once per connection, so an upstream
 whose addresses are all down fails the request instead of looping.
 
-Multiple addresses are dialled in a staggered parallel race: the sticky address
-starts immediately and each subsequent address starts after
-`upstream-dial-stagger` (default 250ms), so a hanging address cannot hold the
-request for the full dial timeout while a healthy address exists. The first
-successful handshake wins and the remaining attempts are cancelled.
+Multi-address dialling is primary-first with adaptive hedging, not a race of
+every address on every connection:
+
+- The preferred healthy address is dialled alone. If it completes normally,
+  exactly one TCP/TLS handshake happens.
+- If it fails immediately, the next healthy address starts immediately.
+- If it has not answered within `max(upstream-dial-hedge, 2 × EWMA)`, a backup
+  address starts. The learned EWMA is the address's recent successful handshake
+  time, so a consistently fast primary is not raced unnecessarily while a hung
+  primary still fails over in well under the dial timeout.
+- At most 3 addresses are dialled concurrently. The first successful handshake
+  wins; the remaining attempts are cancelled and their connections closed.
+- Backups are ordered by learned handshake time, and cooling addresses by when
+  their cooldown ends, so recovery follows the most promising candidates first.
 
 TLS still verifies the certificate against the real upstream name, so pinning
 cannot weaken authentication.

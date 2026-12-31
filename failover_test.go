@@ -220,7 +220,7 @@ func TestStickyFailoverKeepsWorkingAddress(t *testing.T) {
 	}
 }
 
-// TestParallelDialUsesFastAddressWhileSlowHangs verifies the staggered race:
+// TestParallelDialUsesFastAddressWhileSlowHangs verifies adaptive hedging:
 // the first (hanging) address must not hold the request for its full timeout
 // when a later address is healthy.
 func TestParallelDialUsesFastAddressWhileSlowHangs(t *testing.T) {
@@ -279,7 +279,7 @@ func TestParallelDialUsesFastAddressWhileSlowHangs(t *testing.T) {
 	rt.connectAddrs = []string{hangLn.Addr().String(), liveAddr}
 	rt.dialTimeout = 3 * time.Second
 	rt.tlsHandshakeTimeout = 3 * time.Second
-	rt.dialStagger = 50 * time.Millisecond
+	rt.dialHedge = 50 * time.Millisecond
 	rt.SetTLSBase(&tls.Config{ServerName: innerName, RootCAs: roots})
 
 	start := time.Now()
@@ -373,4 +373,135 @@ func TestHealthProbeClearsFailure(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("healthy address failure state was not cleared by health probe")
+}
+
+// TestHealthyPrimaryDoesNotHedge verifies that a fast, healthy primary is
+// dialled alone: backups are never started when the primary completes within
+// the hedge delay.
+func TestHealthyPrimaryDoesNotHedge(t *testing.T) {
+	priv := genX25519(t)
+	const publicName = "public.example"
+	const innerName = "secret.example"
+
+	serverCert, roots := selfSignedCertNames(t, innerName, publicName)
+	serverECHConfig := marshalECHConfig(echConfig{
+		ConfigID:     42,
+		KEMID:        hpkeKEM_X25519_HKDF_SHA256,
+		PublicKey:    priv.PublicKey().Bytes(),
+		CipherSuites: defaultCipherSuites(),
+		PublicName:   []byte(publicName),
+	})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{serverCert},
+		EncryptedClientHelloKeys: []tls.EncryptedClientHelloKey{{
+			Config:     serverECHConfig,
+			PrivateKey: priv.Bytes(),
+		}},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// A second live address that would also succeed if a backup were started.
+	u, _ := url.Parse("https://" + innerName + "/")
+	rt := newECHTransport(u, marshalECHConfigList([]echConfig{{
+		ConfigID:     42,
+		KEMID:        hpkeKEM_X25519_HKDF_SHA256,
+		PublicKey:    priv.PublicKey().Bytes(),
+		CipherSuites: defaultCipherSuites(),
+		PublicName:   []byte(publicName),
+	}}), func(string, ...any) {})
+	rt.connectAddrs = []string{srv.Listener.Addr().String(), srv.Listener.Addr().String()}
+	rt.dialHedge = 5 * time.Second
+	rt.SetTLSBase(&tls.Config{ServerName: innerName, RootCAs: roots})
+
+	start := time.Now()
+	req, _ := http.NewRequest(http.MethodGet, "https://"+innerName+"/", nil)
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	resp.Body.Close()
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("healthy primary took %s; should not wait for hedge", elapsed)
+	}
+}
+
+// TestAdaptiveHedgeUsesLearnedHandshakeTime checks the hedge delay grows with a
+// slow but successful primary, and stays at the configured minimum for an
+// unknown/fast one.
+func TestAdaptiveHedgeUsesLearnedHandshakeTime(t *testing.T) {
+	u, _ := url.Parse("https://upstream.example/")
+	rt := newECHTransport(u, nil, func(string, ...any) {})
+	rt.connectAddrs = []string{"a", "b"}
+	rt.dialHedge = 500 * time.Millisecond
+	rt.growAddrStateLocked(2)
+	rt.dialEWMA[0] = 100 * time.Millisecond
+	if got := rt.hedgeDelay(0); got != 500*time.Millisecond {
+		t.Fatalf("fast primary hedge = %s, want 500ms minimum", got)
+	}
+	rt.dialEWMA[0] = 800 * time.Millisecond
+	if got := rt.hedgeDelay(0); got != 1600*time.Millisecond {
+		t.Fatalf("slow primary hedge = %s, want 1.6s", got)
+	}
+}
+
+// TestImmediateFailureStartsBackupImmediately checks that an error (rather than
+// a hang) advances to the next candidate without waiting for the hedge timer.
+func TestImmediateFailureStartsBackupImmediately(t *testing.T) {
+	priv := genX25519(t)
+	const publicName = "public.example"
+	const innerName = "secret.example"
+	serverCert, roots := selfSignedCertNames(t, innerName, publicName)
+	serverECHConfig := marshalECHConfig(echConfig{
+		ConfigID:     42,
+		KEMID:        hpkeKEM_X25519_HKDF_SHA256,
+		PublicKey:    priv.PublicKey().Bytes(),
+		CipherSuites: defaultCipherSuites(),
+		PublicName:   []byte(publicName),
+	})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{serverCert},
+		EncryptedClientHelloKeys: []tls.EncryptedClientHelloKey{{
+			Config:     serverECHConfig,
+			PrivateKey: priv.Bytes(),
+		}},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := l.Addr().String()
+	l.Close()
+
+	u, _ := url.Parse("https://" + innerName + "/")
+	rt := newECHTransport(u, marshalECHConfigList([]echConfig{{
+		ConfigID:     42,
+		KEMID:        hpkeKEM_X25519_HKDF_SHA256,
+		PublicKey:    priv.PublicKey().Bytes(),
+		CipherSuites: defaultCipherSuites(),
+		PublicName:   []byte(publicName),
+	}}), func(string, ...any) {})
+	rt.connectAddrs = []string{dead, srv.Listener.Addr().String()}
+	rt.dialHedge = 5 * time.Second
+	rt.SetTLSBase(&tls.Config{ServerName: innerName, RootCAs: roots})
+
+	start := time.Now()
+	req, _ := http.NewRequest(http.MethodGet, "https://"+innerName+"/", nil)
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	resp.Body.Close()
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("immediate failure took %s; backup should start immediately", elapsed)
+	}
 }

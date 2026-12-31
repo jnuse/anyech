@@ -76,7 +76,7 @@ type config struct {
 	upstreamServerName            string
 	upstreamFailoverCooldown      time.Duration
 	upstreamFailoverMaxCooldown   time.Duration
-	upstreamDialStagger           time.Duration
+	upstreamDialHedge             time.Duration
 	healthCheckEnabled            bool
 	healthCheckInterval           time.Duration
 	healthCheckTimeout            time.Duration
@@ -106,7 +106,7 @@ const (
 	defaultUpstreamExpectContinueTimeout = time.Second
 	defaultUpstreamFailoverCooldown      = 30 * time.Second
 	defaultUpstreamFailoverMaxCooldown   = 10 * time.Minute
-	defaultUpstreamDialStagger           = 250 * time.Millisecond
+	defaultUpstreamDialHedge             = 500 * time.Millisecond
 	defaultHealthCheckEnabled            = false
 	defaultHealthCheckInterval           = 30 * time.Second
 	defaultHealthCheckTimeout            = 5 * time.Second
@@ -324,7 +324,7 @@ func configFromFile(fc *fileConfig, path string) (*config, error) {
 	cfg.upstreamServerName = str(fc.UpstreamServerName, "")
 	cfg.upstreamFailoverCooldown = dur(fc.UpstreamFailoverCooldown, defaultUpstreamFailoverCooldown)
 	cfg.upstreamFailoverMaxCooldown = dur(fc.UpstreamFailoverMaxCooldown, defaultUpstreamFailoverMaxCooldown)
-	cfg.upstreamDialStagger = dur(fc.UpstreamDialStagger, defaultUpstreamDialStagger)
+	cfg.upstreamDialHedge = dur(fc.UpstreamDialHedge, defaultUpstreamDialHedge)
 	cfg.healthCheckEnabled = boolean(fc.HealthCheckEnabled, defaultHealthCheckEnabled)
 	cfg.healthCheckInterval = dur(fc.HealthCheckInterval, defaultHealthCheckInterval)
 	cfg.healthCheckTimeout = dur(fc.HealthCheckTimeout, defaultHealthCheckTimeout)
@@ -456,8 +456,8 @@ func validateNumericSettings(c *config) error {
 	if c.upstreamFailoverMaxCooldown < 0 {
 		return errors.New("upstream-failover-max-cooldown must not be negative")
 	}
-	if c.upstreamDialStagger < 0 {
-		return errors.New("upstream-dial-stagger must not be negative")
+	if c.upstreamDialHedge < 0 {
+		return errors.New("upstream-dial-hedge must not be negative")
 	}
 	if c.healthCheckInterval <= 0 {
 		return errors.New("health-check-interval must be positive")
@@ -505,7 +505,7 @@ func (c *config) transportOptions() transportOptions {
 		tlsServerName:         c.upstreamServerName,
 		failoverCooldown:      c.upstreamFailoverCooldown,
 		failoverMaxCooldown:   c.upstreamFailoverMaxCooldown,
-		dialStagger:           c.upstreamDialStagger,
+		dialHedge:             c.upstreamDialHedge,
 		healthCheckEnabled:    c.healthCheckEnabled,
 		healthCheckInterval:   c.healthCheckInterval,
 		healthCheckTimeout:    c.healthCheckTimeout,

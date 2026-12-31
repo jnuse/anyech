@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -53,7 +54,7 @@ type echTransport struct {
 	tlsServerName         string
 	failoverCooldown      time.Duration
 	failoverMaxCooldown   time.Duration
-	dialStagger           time.Duration
+	dialHedge             time.Duration
 	healthCheckEnabled    bool
 	healthCheckInterval   time.Duration
 	healthCheckTimeout    time.Duration
@@ -91,6 +92,11 @@ type echTransport struct {
 	failCount     []int
 	cooldownUntil []time.Time
 
+	// dialEWMA is the exponentially weighted moving average of a successful
+	// TCP+TLS handshake duration per address. It drives the adaptive hedge delay:
+	// a fast, healthy primary is given more room before a backup is started.
+	dialEWMA []time.Duration
+
 	// healthStop is the cancel function of the running health-check loop (if
 	// any). It is replaced when health-check settings change on reload.
 	healthStop context.CancelFunc
@@ -118,7 +124,7 @@ func newECHTransport(upstream *url.URL, echConfigList []byte, logf func(string, 
 		http2:                 true,
 		failoverCooldown:      30 * time.Second,
 		failoverMaxCooldown:   10 * time.Minute,
-		dialStagger:           250 * time.Millisecond,
+		dialHedge:             500 * time.Millisecond,
 		healthCheckInterval:   30 * time.Second,
 		healthCheckTimeout:    5 * time.Second,
 		active:                -1,
@@ -191,125 +197,12 @@ func (t *echTransport) dialTLS(ctx context.Context, network, addr string) (net.C
 		addrs = []string{addr}
 	}
 
-	// tryAddrs races the addresses in sticky order. The first address starts
-	// immediately; each subsequent one starts after dialStagger, so a hanging
-	// address cannot hold the request for the full dial timeout while another
-	// address is healthy. Every address is attempted at most once per dial.
-	//
-	// It stops early for an ECH rejection, which is a property of the config
-	// rather than of the address, and returns that error so the caller can adopt
-	// the server's retry config.
+	// tryAddrs dials the preferred healthy address first and only starts a
+	// backup when the primary fails immediately or has been silent for the
+	// adaptive hedge delay. Healthy connections therefore cost exactly one
+	// attempt; a hung address still fails over quickly.
 	tryAddrs := func() (net.Conn, error) {
-		order := t.addrOrder(len(addrs))
-		if len(order) == 1 {
-			idx := order[0]
-			a := addrs[idx]
-			conn, err := t.dialAndHandshake(ctx, network, a)
-			if err == nil {
-				t.setActiveAddr(idx)
-				t.logf("upstream address %s connected", a)
-				return conn, nil
-			}
-			if ctx.Err() == nil {
-				t.recordAddrFailure(idx, a, err)
-			}
-			return nil, err
-		}
-
-		type result struct {
-			idx  int
-			addr string
-			conn net.Conn
-			err  error
-		}
-		attemptCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		results := make(chan result, len(order))
-		start := time.Now()
-
-		// Launch attempts in order, staggered by dialStagger. A worker waits for
-		// its stagger slot but aborts without dialling if another address has
-		// already succeeded, an ECH rejection arrived, or the client canceled.
-		go func() {
-			stagger := t.dialStagger
-			for i, idx := range order {
-				if i > 0 && stagger > 0 {
-					timer := time.NewTimer(stagger)
-					select {
-					case <-timer.C:
-					case <-attemptCtx.Done():
-						timer.Stop()
-						return
-					}
-				}
-				if attemptCtx.Err() != nil {
-					return
-				}
-				go func(idx int, a string) {
-					conn, err := t.dialAndHandshake(attemptCtx, network, a)
-					if conn != nil && attemptCtx.Err() != nil {
-						conn.Close()
-						conn = nil
-						err = attemptCtx.Err()
-					}
-					results <- result{idx: idx, addr: a, conn: conn, err: err}
-				}(idx, addrs[idx])
-			}
-		}()
-
-		// finish drains attempts that already completed and closes connections
-		// that lost the race. The results channel is buffered for every address,
-		// so dialers never block trying to report their result.
-		finish := func() {
-			cancel()
-			for {
-				select {
-				case r := <-results:
-					if r.conn != nil {
-						r.conn.Close()
-					}
-				default:
-					return
-				}
-			}
-		}
-
-		var lastErr error
-		for remaining := len(order); remaining > 0; remaining-- {
-			select {
-			case <-ctx.Done():
-				// The caller has gone away: stop racing and report cancellation
-				// rather than blaming any address.
-				finish()
-				if lastErr != nil {
-					return nil, lastErr
-				}
-				return nil, ctx.Err()
-			case r := <-results:
-				if r.err == nil {
-					t.setActiveAddr(r.idx)
-					t.logf("upstream address %s won dial race (duration=%s, candidates=%d)", r.addr, time.Since(start).Round(time.Millisecond), len(order))
-					finish()
-					return r.conn, nil
-				}
-				lastErr = r.err
-
-				var rej *tls.ECHRejectionError
-				if errors.As(r.err, &rej) {
-					finish()
-					return nil, r.err
-				}
-				if ctx.Err() != nil {
-					finish()
-					return nil, r.err
-				}
-				// Do not stop the race because one attempt failed: other
-				// addresses may still succeed. attemptCtx is cancelled only by
-				// this function, and the loop exits once every attempt reports.
-				t.recordAddrFailure(r.idx, r.addr, r.err)
-			}
-		}
-		return nil, lastErr
+		return t.tryAddrs(ctx, network, addrs)
 	}
 
 	conn, err := tryAddrs()
@@ -335,6 +228,206 @@ func (t *echTransport) dialTLS(ctx context.Context, network, addr string) (net.C
 	// Retry once with the adopted config. A second rejection is final: looping
 	// would just spin against an upstream that keeps refusing us.
 	return tryAddrs()
+}
+
+// maxParallelDials bounds how many addresses are dialled at once for a single
+// connection. The primary starts immediately; backups only start on immediate
+// failure or after the adaptive hedge delay, so this cap is rarely reached.
+const maxParallelDials = 3
+
+// tryAddrs implements primary-first dialling with adaptive hedging.
+func (t *echTransport) tryAddrs(ctx context.Context, network string, addrs []string) (net.Conn, error) {
+	order := t.addrOrder(len(addrs))
+	if len(order) == 1 {
+		idx := order[0]
+		a := addrs[idx]
+		start := time.Now()
+		conn, err := t.dialAndHandshake(ctx, network, a)
+		if err == nil {
+			t.recordAddrSuccess(idx, time.Since(start))
+			t.logf("upstream address %s connected", a)
+			return conn, nil
+		}
+		if ctx.Err() == nil {
+			t.recordAddrFailure(idx, a, err)
+		}
+		return nil, err
+	}
+
+	type result struct {
+		idx      int
+		addr     string
+		conn     net.Conn
+		err      error
+		duration time.Duration
+	}
+
+	attemptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan result, len(order))
+	start := time.Now()
+	next := 0
+	inFlight := 0
+	started := 0
+	var lastErr error
+
+	var hedgeTimer *time.Timer
+	var hedgeCh <-chan time.Time
+	stopHedge := func() {
+		if hedgeTimer != nil {
+			hedgeTimer.Stop()
+			hedgeTimer = nil
+			hedgeCh = nil
+		}
+	}
+	armHedge := func(idx int) {
+		stopHedge()
+		if next >= len(order) || inFlight >= maxParallelDials {
+			return
+		}
+		hedgeTimer = time.NewTimer(t.hedgeDelay(idx))
+		hedgeCh = hedgeTimer.C
+	}
+	startNext := func() bool {
+		if next >= len(order) || inFlight >= maxParallelDials {
+			return false
+		}
+		idx := order[next]
+		next++
+		inFlight++
+		started++
+		a := addrs[idx]
+		go func() {
+			attemptStart := time.Now()
+			conn, err := t.dialAndHandshake(attemptCtx, network, a)
+			duration := time.Since(attemptStart)
+			if conn != nil && attemptCtx.Err() != nil {
+				conn.Close()
+				conn = nil
+				err = attemptCtx.Err()
+			}
+			results <- result{idx: idx, addr: a, conn: conn, err: err, duration: duration}
+		}()
+		armHedge(idx)
+		return true
+	}
+	// finish cancels all outstanding attempts and closes connections that lost
+	// the race. It does not wait for the losing dialers: DialContext and the
+	// TLS handshake honour attemptCtx, and the results channel is buffered for
+	// every candidate, so they can finish and be discarded asynchronously.
+	finish := func() {
+		stopHedge()
+		cancel()
+		for {
+			select {
+			case r := <-results:
+				if r.conn != nil {
+					r.conn.Close()
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	startNext()
+	for {
+		if inFlight == 0 && next >= len(order) {
+			finish()
+			return nil, lastErr
+		}
+		select {
+		case <-ctx.Done():
+			finish()
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		case <-hedgeCh:
+			hedgeTimer = nil
+			hedgeCh = nil
+			startNext()
+		case r := <-results:
+			inFlight--
+			if r.err == nil {
+				t.recordAddrSuccess(r.idx, r.duration)
+				if started > 1 {
+					t.logf("upstream address %s won dial race (duration=%s, started=%d, candidates=%d)",
+						r.addr, time.Since(start).Round(time.Millisecond), started, len(order))
+				}
+				finish()
+				return r.conn, nil
+			}
+			lastErr = r.err
+
+			var rej *tls.ECHRejectionError
+			if errors.As(r.err, &rej) {
+				finish()
+				return nil, r.err
+			}
+			if ctx.Err() != nil {
+				finish()
+				return nil, r.err
+			}
+			t.recordAddrFailure(r.idx, r.addr, r.err)
+			// A failed attempt frees its slot: start the next healthy candidate
+			// immediately instead of waiting for a hedge timer.
+			if !startNext() {
+				stopHedge()
+			}
+		}
+	}
+}
+
+// hedgeDelay returns how long to wait for idx before starting a backup. It is
+// the configured base delay or twice that address's successful handshake EWMA,
+// whichever is larger. A learned slow path is thus allowed to finish without
+// spawning redundant dials, while an unknown or hung path gets a prompt backup.
+func (t *echTransport) hedgeDelay(idx int) time.Duration {
+	t.mu.Lock()
+	base := t.dialHedge
+	var ewma time.Duration
+	if idx >= 0 && idx < len(t.dialEWMA) {
+		ewma = t.dialEWMA[idx]
+	}
+	t.mu.Unlock()
+	if base < 0 {
+		base = 0
+	}
+	d := 2 * ewma
+	if d < base {
+		d = base
+	}
+	return d
+}
+
+// recordAddrSuccess records a successful handshake, updates the address's
+// handshake-time EWMA, makes it the sticky active address, and clears its
+// failure state.
+func (t *echTransport) recordAddrSuccess(idx int, duration time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if idx < 0 || idx >= len(t.connectAddrs) {
+		return
+	}
+	t.growAddrStateLocked(len(t.connectAddrs))
+	if duration > 0 && idx < len(t.dialEWMA) {
+		if t.dialEWMA[idx] == 0 {
+			t.dialEWMA[idx] = duration
+		} else {
+			t.dialEWMA[idx] = (t.dialEWMA[idx]*3 + duration) / 4
+		}
+	}
+	t.active = idx
+	if idx < len(t.failedAt) {
+		t.failedAt[idx] = time.Time{}
+	}
+	if idx < len(t.failCount) {
+		t.failCount[idx] = 0
+	}
+	if idx < len(t.cooldownUntil) {
+		t.cooldownUntil[idx] = time.Time{}
+	}
 }
 
 // recordAddrFailure marks an address as recently failed and advances the sticky
@@ -378,6 +471,11 @@ func (t *echTransport) growAddrStateLocked(n int) {
 		grown := make([]time.Time, n)
 		copy(grown, t.cooldownUntil)
 		t.cooldownUntil = grown
+	}
+	if len(t.dialEWMA) != n {
+		grown := make([]time.Duration, n)
+		copy(grown, t.dialEWMA)
+		t.dialEWMA = grown
 	}
 }
 
@@ -426,8 +524,10 @@ func (t *echTransport) markAddrHealthy(idx int) {
 
 // addrOrder returns the indices to attempt, in order, for this dial: starting at
 // the sticky active address and wrapping around. Addresses that failed within
-// failoverCooldown are moved behind healthy ones, but still appear exactly once
-// so an all-dead round terminates instead of looping.
+// their cooldown are moved behind healthy ones, but still appear exactly once so
+// an all-dead round terminates instead of looping. Among backups, addresses with
+// a faster learned handshake time come first; among cooling addresses, the one
+// whose cooldown ends soonest comes first.
 func (t *echTransport) addrOrder(n int) []int {
 	t.mu.Lock()
 	start := 0
@@ -437,13 +537,14 @@ func (t *echTransport) addrOrder(n int) []int {
 	cooldown := t.failoverCooldown
 	failedAt := append([]time.Time(nil), t.failedAt...)
 	cooldownUntil := append([]time.Time(nil), t.cooldownUntil...)
+	ewma := append([]time.Duration(nil), t.dialEWMA...)
 	t.mu.Unlock()
 
 	base := make([]int, n)
 	for i := range base {
 		base[i] = (start + i) % n
 	}
-	if cooldown <= 0 || (len(failedAt) == 0 && len(cooldownUntil) == 0) {
+	if cooldown <= 0 && len(ewma) == 0 {
 		return base
 	}
 	now := time.Now()
@@ -463,6 +564,42 @@ func (t *echTransport) addrOrder(n int) []int {
 		} else {
 			healthy = append(healthy, idx)
 		}
+	}
+	// Keep healthy[0] as the primary (the sticky active address, or the first
+	// healthy one in rotation), and order backups by learned handshake time.
+	if len(healthy) > 1 {
+		backups := healthy[1:]
+		sort.SliceStable(backups, func(i, j int) bool {
+			a, b := backups[i], backups[j]
+			var da, db time.Duration
+			if a < len(ewma) {
+				da = ewma[a]
+			}
+			if b < len(ewma) {
+				db = ewma[b]
+			}
+			if da == 0 {
+				da = time.Duration(1<<63 - 1)
+			}
+			if db == 0 {
+				db = time.Duration(1<<63 - 1)
+			}
+			return da < db
+		})
+	}
+	if len(cooling) > 1 {
+		deadline := func(idx int) time.Time {
+			if idx < len(cooldownUntil) && !cooldownUntil[idx].IsZero() {
+				return cooldownUntil[idx]
+			}
+			if idx < len(failedAt) && !failedAt[idx].IsZero() {
+				return failedAt[idx].Add(cooldown)
+			}
+			return time.Time{}
+		}
+		sort.SliceStable(cooling, func(i, j int) bool {
+			return deadline(cooling[i]).Before(deadline(cooling[j]))
+		})
 	}
 	return append(healthy, cooling...)
 }
@@ -620,7 +757,7 @@ func (t *echTransport) Configure(opts transportOptions) {
 	if opts.failoverMaxCooldown > 0 {
 		t.failoverMaxCooldown = opts.failoverMaxCooldown
 	}
-	t.dialStagger = opts.dialStagger
+	t.dialHedge = opts.dialHedge
 	t.healthCheckEnabled = opts.healthCheckEnabled
 	if opts.healthCheckInterval > 0 {
 		t.healthCheckInterval = opts.healthCheckInterval
@@ -649,7 +786,7 @@ type transportOptions struct {
 	tlsServerName         string
 	failoverCooldown      time.Duration
 	failoverMaxCooldown   time.Duration
-	dialStagger           time.Duration
+	dialHedge             time.Duration
 	healthCheckEnabled    bool
 	healthCheckInterval   time.Duration
 	healthCheckTimeout    time.Duration
