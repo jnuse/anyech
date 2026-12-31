@@ -5,9 +5,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -35,32 +35,86 @@ type config struct {
 	upstream      *url.URL
 	upstreamPath  string // fixed upstream path; "" keeps the inbound path
 	upstreamAddr  string // explicit host:port to dial; "" resolves name
+	upstreamAddrs []string
 	hostsPaths    []string
-	configPath    string   // config file in use, for reload
-	origArgs      []string // original command line, replayed on reload
+	configPath    string // config file in use, for reload
 	echConfigList []echConfig
 	overrides     echOverrides
 	fetchFromDNS  bool   // fetch the source list from a DNS HTTPS record
 	dohURL        string // DNS-over-HTTPS resolver endpoint
 	echDNSName    string // name whose HTTPS record is queried
 	echRefresh    time.Duration
-	// Bytes are deliberately not stored: -ech-config-list/-hpke-public-key are
-	// startup inputs, and a reload re-reading them would change what the ECH
-	// config means in ways nothing else here tracks.
-	echListRaw  string
-	hpkeKeyRaw  string
-	showVersion bool // print the version and exit
+	// Raw config strings are kept so reload diffing can report changes to the
+	// source ECH config without re-encoding parsed structures.
+	echListRaw string
+	hpkeKeyRaw string
 
-	// Inbound TLS termination.
-	tlsCert        string
-	tlsKey         string
-	sniAllow       []string
-	trustedProxies []*net.IPNet
+	// Inbound TLS termination and HTTP server tuning.
+	tlsCert           string
+	tlsKey            string
+	tlsMinVersion     uint16
+	sniAllow          []string
+	trustedProxies    []*net.IPNet
+	readHeaderTimeout time.Duration
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
+	idleTimeout       time.Duration
+	maxHeaderBytes    int
+	shutdownTimeout   time.Duration
+	accessLog         bool
 
-	// file holds the raw config-file values, so reload can tell whether a
-	// setting was changed in the file or pinned by a flag (flags win).
-	file *fileConfig
+	// Upstream transport tuning.
+	upstreamDialTimeout           time.Duration
+	upstreamTLSHandshakeTimeout   time.Duration
+	upstreamResponseHeaderTimeout time.Duration
+	upstreamIdleConnTimeout       time.Duration
+	upstreamMaxIdleConns          int
+	upstreamMaxIdleConnsPerHost   int
+	upstreamKeepAlive             time.Duration
+	upstreamExpectContinueTimeout time.Duration
+	upstreamHTTP2                 bool
+	upstreamServerName            string
+	upstreamFailoverCooldown      time.Duration
+	upstreamFailoverMaxCooldown   time.Duration
+	upstreamDialStagger           time.Duration
+	healthCheckEnabled            bool
+	healthCheckInterval           time.Duration
+	healthCheckTimeout            time.Duration
+
+	// DoH client tuning.
+	dohTimeout             time.Duration
+	dohMaxIdleConns        int
+	dohIdleConnTimeout     time.Duration
+	dohTLSHandshakeTimeout time.Duration
 }
+
+const (
+	defaultTLSMinVersion                 = "1.3"
+	defaultReadHeaderTimeout             = 15 * time.Second
+	defaultReadTimeout                   = 0
+	defaultWriteTimeout                  = 0
+	defaultIdleTimeout                   = 120 * time.Second
+	defaultMaxHeaderBytes                = 1 << 20
+	defaultShutdownTimeout               = 15 * time.Second
+	defaultUpstreamDialTimeout           = 10 * time.Second
+	defaultUpstreamTLSHandshakeTimeout   = 10 * time.Second
+	defaultUpstreamResponseHeaderTimeout = 0
+	defaultUpstreamIdleConnTimeout       = 90 * time.Second
+	defaultUpstreamMaxIdleConns          = 100
+	defaultUpstreamMaxIdleConnsPerHost   = 16
+	defaultUpstreamKeepAlive             = 30 * time.Second
+	defaultUpstreamExpectContinueTimeout = time.Second
+	defaultUpstreamFailoverCooldown      = 30 * time.Second
+	defaultUpstreamFailoverMaxCooldown   = 10 * time.Minute
+	defaultUpstreamDialStagger           = 250 * time.Millisecond
+	defaultHealthCheckEnabled            = false
+	defaultHealthCheckInterval           = 30 * time.Second
+	defaultHealthCheckTimeout            = 5 * time.Second
+	defaultDohTimeout                    = 10 * time.Second
+	defaultDohMaxIdleConns               = 4
+	defaultDohIdleConnTimeout            = 60 * time.Second
+	defaultDohTLSHandshakeTimeout        = 10 * time.Second
+)
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
@@ -69,6 +123,10 @@ func main() {
 	// Subcommands: "anyech reload" asks a running instance to re-read its
 	// config file. Everything else is the server itself.
 	if len(os.Args) > 1 && os.Args[1] == "reload" {
+		if len(os.Args) != 2 {
+			fmt.Fprintf(os.Stderr, "anyech: unexpected arguments: %s\n", strings.Join(os.Args[1:], " "))
+			os.Exit(2)
+		}
 		if err := sendReload(); err != nil {
 			fmt.Fprintf(os.Stderr, "anyech: %v\n", err)
 			os.Exit(1)
@@ -77,208 +135,262 @@ func main() {
 		return
 	}
 
-	cfg, err := parseConfig(os.Args[1:])
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
-		}
-		fmt.Fprintf(os.Stderr, "anyech: %v\n", err)
-		os.Exit(2)
-	}
-	if cfg.showVersion {
+	if len(os.Args) == 2 && (os.Args[1] == "version" || os.Args[1] == "--version") {
 		fmt.Printf("anyech %s\n", version)
 		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "check" {
+		if err := checkConfig(); err != nil {
+			fmt.Fprintf(os.Stderr, "anyech: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("anyech: configuration is valid")
+		return
+	}
+	if len(os.Args) > 1 {
+		fmt.Fprintf(os.Stderr, "anyech: unexpected arguments: %s\n", strings.Join(os.Args[1:], " "))
+		os.Exit(2)
+	}
+	path, err := defaultConfigPath()
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		log.Fatal(err)
 	}
 	if err := run(cfg); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func parseConfig(args []string) (*config, error) {
-	cfg, _, err := parseConfigFlags(args)
-	return cfg, err
+// loadConfig loads and validates the config file next to the executable. The
+// file is required: anyech is configured exclusively through it.
+func loadConfig(path string) (*config, error) {
+	fc, err := loadConfigFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("load config file: %w", err)
+	}
+	log.Printf("loaded config from %s", path)
+	return configFromFile(fc, path)
 }
 
-// parseConfigFlags is parseConfig plus the parsed flag set. Reload uses the flag
-// set to rebuild the argument list it replays when re-reading the config file.
-func parseConfigFlags(args []string) (*config, *flag.FlagSet, error) {
-	fs := flag.NewFlagSet("anyech", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "anyech: reverse proxy with mandatory Encrypted Client Hello.\n\n")
-		fmt.Fprintf(fs.Output(), "Usage: anyech [-config file] -upstream https://host [flags]\n")
-		fmt.Fprintf(fs.Output(), "       anyech reload\n\n")
-		fmt.Fprintf(fs.Output(), "Flags override values from the config file, which defaults to\n")
-		fmt.Fprintf(fs.Output(), "%s next to the executable.\n\n", configFileName)
-		fs.PrintDefaults()
+// checkConfig validates the config file and every referenced input without
+// binding a listener or changing any running state. It is intended for
+// `anyech check` before restarting/reloading.
+func checkConfig() error {
+	path, err := defaultConfigPath()
+	if err != nil {
+		return err
 	}
-
-	var fc *fileConfig
-	configPath := fs.String("config", "", "config file path (default: "+configFileName+" next to the executable)")
-
-	listen := fs.String("listen", "", "address to listen on for inbound requests (default "+defaultListen+")")
-	upstreamStr := fs.String("upstream", "", "upstream URL to forward all requests to, e.g. https://example.com (required)")
-	upstreamPath := fs.String("upstream-path", "", "fixed upstream request path, replacing the inbound path (e.g. /dns-query)")
-	upstreamAddr := fs.String("upstream-addr", "", "connect to this host:port instead of resolving the upstream name (avoids a plaintext DNS lookup)")
-	echListStr := fs.String("ech-config-list", "", "base64 ECHConfigList to use as the source config (optional)")
-	fetchFromDNS := fs.Bool("ech-from-dns", false, "fetch the source ECHConfigList from the upstream's DNS HTTPS record")
-	echRefresh := fs.Duration("ech-refresh", 0, "re-fetch the ECHConfigList from DNS at this interval (0 disables)")
-	dohURL := fs.String("doh", "", "DNS-over-HTTPS resolver endpoint for -ech-from-dns (default "+defaultDoHURL+")")
-	echDNSName := fs.String("ech-dns-name", "", "name to query for the HTTPS record (default: upstream host)")
-	outerSNI := fs.String("outer-sni", "", "override the ECH outer SNI (public_name) sent in cleartext")
-	hpkeKeyStr := fs.String("hpke-public-key", "", "override the ECH HPKE public key (base64)")
-	tlsCert := fs.String("tls-cert", "", "PEM certificate for the inbound listener (enables HTTPS; requires -tls-key)")
-	tlsKey := fs.String("tls-key", "", "PEM private key for the inbound listener (requires -tls-cert)")
-	sniAllow := fs.String("sni-allow", "", "comma-separated SNI names accepted on the inbound listener (default: accept any)")
-	trustedProxies := fs.String("trusted-proxies", "", "comma-separated CIDRs whose X-Forwarded-* headers are trusted")
-	showVersion := fs.Bool("version", false, "print the version and exit")
-
-	if err := fs.Parse(args); err != nil {
-		return nil, fs, err
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return err
 	}
-	if extra := fs.Args(); len(extra) > 0 {
-		return nil, fs, fmt.Errorf("unexpected arguments: %s", strings.Join(extra, " "))
+	if err := validateConfigInputs(cfg); err != nil {
+		return err
 	}
-	if *showVersion {
-		return &config{showVersion: true}, fs, nil
-	}
+	return nil
+}
 
-	// Load the config file first so flags can override it. An explicitly named
-	// file must exist; the default one is optional.
-	path := *configPath
-	if path == "" {
-		if p, err := defaultConfigPath(); err == nil && fileExists(p) {
-			path = p
+// validateConfigInputs performs the expensive/optional validation that startup
+// and reload also perform: TLS material, SNI allow list, ECH material, and (when
+// configured) DoH fetching. It does not bind a port.
+func validateConfigInputs(cfg *config) error {
+	if cfg.tlsCert != "" {
+		if _, err := loadInboundPolicyWithMinVersion(cfg.tlsCert, cfg.tlsKey, cfg.sniAllow, cfg.tlsMinVersion); err != nil {
+			return fmt.Errorf("inbound TLS: %w", err)
 		}
 	}
-	if path != "" {
-		loaded, err := loadConfigFile(path)
+	source := cfg.echConfigList
+	if cfg.fetchFromDNS {
+		list, err := fetchECHSourceWithOptions(cfg.dohURL, cfg.echDNSName, cfg.dohOptions())
 		if err != nil {
-			// Only a missing *default* file is tolerated. An explicitly named
-			// file, or any other error, must stop startup: silently ignoring it
-			// would run with values the user did not ask for.
-			if !(errors.Is(err, os.ErrNotExist) && *configPath == "") {
-				return nil, fs, fmt.Errorf("load config file: %w", err)
-			}
-		} else {
-			fc = loaded
-			log.Printf("loaded config from %s", path)
+			return err
 		}
+		source = list
 	}
+	if _, err := buildECHConfigList(source, cfg.overrides); err != nil {
+		return err
+	}
+	return nil
+}
 
-	// Resolve each setting: flag if given, else file, else default.
-	pickStr := func(flagVal string, fileVal *string, def string) string {
-		if flagVal != "" {
-			return flagVal
+// configFromFile validates the raw file values and resolves defaults.
+func configFromFile(fc *fileConfig, path string) (*config, error) {
+	str := func(v *string, def string) string {
+		if v != nil {
+			return *v
 		}
-		if fileVal != nil {
-			return *fileVal
+		return def
+	}
+	dur := func(v *time.Duration, def time.Duration) time.Duration {
+		if v != nil {
+			return *v
+		}
+		return def
+	}
+	num := func(v *int, def int) int {
+		if v != nil {
+			return *v
+		}
+		return def
+	}
+	boolean := func(v *bool, def bool) bool {
+		if v != nil {
+			return *v
 		}
 		return def
 	}
 
-	upstreamRes := pickStr(*upstreamStr, fc.field(func(f *fileConfig) *string { return f.Upstream }), "")
+	upstreamRes := str(fc.Upstream, "")
 	if upstreamRes == "" {
-		return nil, fs, errors.New("-upstream is required")
+		return nil, errors.New("upstream is required")
 	}
 	u, err := url.Parse(upstreamRes)
 	if err != nil {
-		return nil, fs, fmt.Errorf("invalid -upstream: %w", err)
+		return nil, fmt.Errorf("invalid upstream: %w", err)
 	}
 	if u.Scheme != "https" {
-		return nil, fs, fmt.Errorf("-upstream must use https (ECH requires TLS), got %q", u.Scheme)
+		return nil, fmt.Errorf("upstream must use https (ECH requires TLS), got %q", u.Scheme)
 	}
 	if u.Hostname() == "" {
-		return nil, fs, errors.New("-upstream must include a host")
+		return nil, errors.New("upstream must include a host")
+	}
+
+	tlsMin, err := parseTLSMinVersion(str(fc.TLSMinVersion, defaultTLSMinVersion))
+	if err != nil {
+		return nil, fmt.Errorf("tls-min-version: %w", err)
 	}
 
 	cfg := &config{
-		listen:       pickStr(*listen, fc.field(func(f *fileConfig) *string { return f.Listen }), defaultListen),
+		listen:       str(fc.Listen, defaultListen),
 		upstream:     u,
-		upstreamPath: pickStr(*upstreamPath, fc.field(func(f *fileConfig) *string { return f.UpstreamPath }), ""),
-		upstreamAddr: pickStr(*upstreamAddr, fc.field(func(f *fileConfig) *string { return f.UpstreamAddr }), ""),
+		upstreamPath: str(fc.UpstreamPath, ""),
+		upstreamAddr: str(fc.UpstreamAddr, ""),
 		overrides: echOverrides{
-			outerSNI: pickStr(*outerSNI, fc.field(func(f *fileConfig) *string { return f.OuterSNI }), ""),
+			outerSNI: str(fc.OuterSNI, ""),
 		},
-		hostsPaths: defaultHostsPaths(),
+		hostsPaths:    defaultHostsPaths(),
+		tlsMinVersion: tlsMin,
+		configPath:    path,
 	}
 	if cfg.upstreamPath != "" && !strings.HasPrefix(cfg.upstreamPath, "/") {
-		return nil, fs, fmt.Errorf("-upstream-path must start with /, got %q", cfg.upstreamPath)
+		return nil, fmt.Errorf("upstream-path must start with /, got %q", cfg.upstreamPath)
+	}
+	if v := str(fc.UpstreamAddrs, ""); v != "" {
+		for _, part := range splitList(v) {
+			addr, err := validateUpstreamAddr(part)
+			if err != nil {
+				return nil, fmt.Errorf("upstream-addrs: %w", err)
+			}
+			cfg.upstreamAddrs = append(cfg.upstreamAddrs, addr)
+		}
 	}
 	if cfg.upstreamAddr != "" {
 		addr, err := validateUpstreamAddr(cfg.upstreamAddr)
 		if err != nil {
-			return nil, fs, fmt.Errorf("-upstream-addr: %w", err)
+			return nil, fmt.Errorf("upstream-addr: %w", err)
 		}
 		cfg.upstreamAddr = addr
 	}
-
-	tlsCertRes := pickStr(*tlsCert, fc.field(func(f *fileConfig) *string { return f.TLSCert }), "")
-	tlsKeyRes := pickStr(*tlsKey, fc.field(func(f *fileConfig) *string { return f.TLSKey }), "")
-	if (tlsCertRes == "") != (tlsKeyRes == "") {
-		return nil, fs, errors.New("-tls-cert and -tls-key must be given together")
+	if v := str(fc.HostsFile, ""); v != "" {
+		cfg.hostsPaths = []string{v}
 	}
-	cfg.tlsCert, cfg.tlsKey = tlsCertRes, tlsKeyRes
 
-	if v := pickStr(*sniAllow, fc.field(func(f *fileConfig) *string { return f.SNIAllow }), ""); v != "" {
+	cfg.tlsCert = str(fc.TLSCert, "")
+	cfg.tlsKey = str(fc.TLSKey, "")
+	if (cfg.tlsCert == "") != (cfg.tlsKey == "") {
+		return nil, errors.New("tls-cert and tls-key must be given together")
+	}
+
+	cfg.readHeaderTimeout = dur(fc.ReadHeaderTimeout, defaultReadHeaderTimeout)
+	cfg.readTimeout = dur(fc.ReadTimeout, defaultReadTimeout)
+	cfg.writeTimeout = dur(fc.WriteTimeout, defaultWriteTimeout)
+	cfg.idleTimeout = dur(fc.IdleTimeout, defaultIdleTimeout)
+	cfg.shutdownTimeout = dur(fc.ShutdownTimeout, defaultShutdownTimeout)
+	cfg.maxHeaderBytes = num(fc.MaxHeaderBytes, defaultMaxHeaderBytes)
+	cfg.accessLog = boolean(fc.AccessLog, false)
+
+	cfg.upstreamDialTimeout = dur(fc.UpstreamDialTimeout, defaultUpstreamDialTimeout)
+	cfg.upstreamTLSHandshakeTimeout = dur(fc.UpstreamTLSHandshakeTimeout, defaultUpstreamTLSHandshakeTimeout)
+	cfg.upstreamResponseHeaderTimeout = dur(fc.UpstreamResponseHeaderTimeout, defaultUpstreamResponseHeaderTimeout)
+	cfg.upstreamIdleConnTimeout = dur(fc.UpstreamIdleConnTimeout, defaultUpstreamIdleConnTimeout)
+	cfg.upstreamMaxIdleConns = num(fc.UpstreamMaxIdleConns, defaultUpstreamMaxIdleConns)
+	cfg.upstreamMaxIdleConnsPerHost = num(fc.UpstreamMaxIdleConnsPerHost, defaultUpstreamMaxIdleConnsPerHost)
+	cfg.upstreamKeepAlive = dur(fc.UpstreamKeepAlive, defaultUpstreamKeepAlive)
+	cfg.upstreamExpectContinueTimeout = dur(fc.UpstreamExpectContinueTimeout, defaultUpstreamExpectContinueTimeout)
+	cfg.upstreamHTTP2 = boolean(fc.UpstreamHTTP2, true)
+	cfg.upstreamServerName = str(fc.UpstreamServerName, "")
+	cfg.upstreamFailoverCooldown = dur(fc.UpstreamFailoverCooldown, defaultUpstreamFailoverCooldown)
+	cfg.upstreamFailoverMaxCooldown = dur(fc.UpstreamFailoverMaxCooldown, defaultUpstreamFailoverMaxCooldown)
+	cfg.upstreamDialStagger = dur(fc.UpstreamDialStagger, defaultUpstreamDialStagger)
+	cfg.healthCheckEnabled = boolean(fc.HealthCheckEnabled, defaultHealthCheckEnabled)
+	cfg.healthCheckInterval = dur(fc.HealthCheckInterval, defaultHealthCheckInterval)
+	cfg.healthCheckTimeout = dur(fc.HealthCheckTimeout, defaultHealthCheckTimeout)
+
+	cfg.dohTimeout = dur(fc.DohTimeout, defaultDohTimeout)
+	cfg.dohMaxIdleConns = num(fc.DohMaxIdleConns, defaultDohMaxIdleConns)
+	cfg.dohIdleConnTimeout = dur(fc.DohIdleConnTimeout, defaultDohIdleConnTimeout)
+	cfg.dohTLSHandshakeTimeout = dur(fc.DohTLSHandshakeTimeout, defaultDohTLSHandshakeTimeout)
+
+	if v := str(fc.SNIAllow, ""); v != "" {
 		// splitList returns an empty (non-nil) slice when the value holds only
 		// separators, which must fail rather than mean "allow everything".
 		cfg.sniAllow = splitList(v)
 	}
-	if v := pickStr(*trustedProxies, fc.field(func(f *fileConfig) *string { return f.TrustedProxies }), ""); v != "" {
+	if v := str(fc.TrustedProxies, ""); v != "" {
 		nets, err := parseTrustedProxies(v)
 		if err != nil {
-			return nil, fs, fmt.Errorf("-trusted-proxies: %w", err)
+			return nil, fmt.Errorf("trusted-proxies: %w", err)
 		}
 		cfg.trustedProxies = nets
 	}
 
-	if v := pickStr(*echListStr, fc.field(func(f *fileConfig) *string { return f.EchConfigList }), ""); v != "" {
+	if v := str(fc.EchConfigList, ""); v != "" {
 		cfg.echListRaw = v
 		raw, err := decodeBase64(v)
 		if err != nil {
-			return nil, fs, fmt.Errorf("invalid -ech-config-list: %w", err)
+			return nil, fmt.Errorf("invalid ech-config-list: %w", err)
 		}
 		list, err := parseECHConfigList(raw)
 		if err != nil {
-			return nil, fs, fmt.Errorf("invalid -ech-config-list: %w", err)
+			return nil, fmt.Errorf("invalid ech-config-list: %w", err)
 		}
 		if len(list) == 0 {
-			return nil, fs, errors.New("-ech-config-list contains no supported ECH configs")
+			return nil, errors.New("ech-config-list contains no supported ECH configs")
 		}
 		cfg.echConfigList = list
 	}
 
-	if v := pickStr(*hpkeKeyStr, fc.field(func(f *fileConfig) *string { return f.HpkePublicKey }), ""); v != "" {
+	if v := str(fc.HpkePublicKey, ""); v != "" {
 		cfg.hpkeKeyRaw = v
 		key, err := decodeBase64(v)
 		if err != nil {
-			return nil, fs, fmt.Errorf("invalid -hpke-public-key: %w", err)
+			return nil, fmt.Errorf("invalid hpke-public-key: %w", err)
 		}
 		cfg.overrides.publicKey = key
 	}
 
-	fetchFromDNSRes := *fetchFromDNS || fc.bool(func(f *fileConfig) *bool { return f.EchFromDNS })
-	dohRes := pickStr(*dohURL, fc.field(func(f *fileConfig) *string { return f.Doh }), defaultDoHURL)
-	echRefreshRes := *echRefresh
-	if echRefreshRes == 0 {
-		echRefreshRes = fc.dur(func(f *fileConfig) *time.Duration { return f.EchRefresh })
-	}
+	fetchFromDNS := boolean(fc.EchFromDNS, false)
+	dohRes := str(fc.Doh, defaultDoHURL)
+	echRefresh := dur(fc.EchRefresh, 0)
 
-	if echRefreshRes != 0 && !fetchFromDNSRes {
-		return nil, fs, errors.New("-ech-refresh requires -ech-from-dns")
+	if echRefresh != 0 && !fetchFromDNS {
+		return nil, errors.New("ech-refresh requires ech-from-dns")
 	}
-	if fetchFromDNSRes {
+	if fetchFromDNS {
 		if cfg.echConfigList != nil {
-			return nil, fs, errors.New("-ech-from-dns cannot be combined with -ech-config-list")
+			return nil, errors.New("ech-from-dns cannot be combined with ech-config-list")
 		}
 		dohU, err := url.Parse(dohRes)
 		if err != nil || dohU.Scheme != "https" {
-			return nil, fs, fmt.Errorf("-doh must be an https URL, got %q", dohRes)
+			return nil, fmt.Errorf("doh must be an https URL, got %q", dohRes)
 		}
 		cfg.fetchFromDNS = true
 		cfg.dohURL = dohRes
-		cfg.echRefresh = echRefreshRes
-		cfg.echDNSName = pickStr(*echDNSName, fc.field(func(f *fileConfig) *string { return f.EchDNSName }), "")
+		cfg.echRefresh = echRefresh
+		cfg.echDNSName = str(fc.EchDNSName, "")
 		if cfg.echDNSName == "" {
 			cfg.echDNSName = u.Hostname()
 		}
@@ -287,13 +399,126 @@ func parseConfigFlags(args []string) (*config, *flag.FlagSet, error) {
 	// Without a config list or DNS fetch, synthesizing a config from scratch
 	// needs both the key and the outer SNI; surface that before binding.
 	if !cfg.fetchFromDNS && cfg.echConfigList == nil && cfg.overrides.empty() {
-		return nil, fs, errors.New("no ECH configuration: provide -ech-from-dns, -ech-config-list, or -outer-sni and -hpke-public-key")
+		return nil, errors.New("no ECH configuration: provide ech-from-dns, ech-config-list, or outer-sni and hpke-public-key")
 	}
+	if err := validateNumericSettings(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
 
-	cfg.configPath = path
-	cfg.origArgs = args
-	cfg.file = fc
-	return cfg, fs, nil
+func validateNumericSettings(c *config) error {
+	if c.readHeaderTimeout < 0 {
+		return errors.New("read-header-timeout must not be negative")
+	}
+	if c.readTimeout < 0 {
+		return errors.New("read-timeout must not be negative")
+	}
+	if c.writeTimeout < 0 {
+		return errors.New("write-timeout must not be negative")
+	}
+	if c.idleTimeout < 0 {
+		return errors.New("idle-timeout must not be negative")
+	}
+	if c.maxHeaderBytes <= 0 {
+		return errors.New("max-header-bytes must be positive")
+	}
+	if c.shutdownTimeout < 0 {
+		return errors.New("shutdown-timeout must not be negative")
+	}
+	if c.upstreamDialTimeout <= 0 {
+		return errors.New("upstream-dial-timeout must be positive")
+	}
+	if c.upstreamTLSHandshakeTimeout <= 0 {
+		return errors.New("upstream-tls-handshake-timeout must be positive")
+	}
+	if c.upstreamResponseHeaderTimeout < 0 {
+		return errors.New("upstream-response-header-timeout must not be negative")
+	}
+	if c.upstreamIdleConnTimeout <= 0 {
+		return errors.New("upstream-idle-conn-timeout must be positive")
+	}
+	if c.upstreamMaxIdleConns <= 0 {
+		return errors.New("upstream-max-idle-conns must be positive")
+	}
+	if c.upstreamMaxIdleConnsPerHost <= 0 {
+		return errors.New("upstream-max-idle-conns-per-host must be positive")
+	}
+	if c.upstreamKeepAlive <= 0 {
+		return errors.New("upstream-keepalive must be positive")
+	}
+	if c.upstreamExpectContinueTimeout < 0 {
+		return errors.New("upstream-expect-continue-timeout must not be negative")
+	}
+	if c.upstreamFailoverCooldown < 0 {
+		return errors.New("upstream-failover-cooldown must not be negative")
+	}
+	if c.upstreamFailoverMaxCooldown < 0 {
+		return errors.New("upstream-failover-max-cooldown must not be negative")
+	}
+	if c.upstreamDialStagger < 0 {
+		return errors.New("upstream-dial-stagger must not be negative")
+	}
+	if c.healthCheckInterval <= 0 {
+		return errors.New("health-check-interval must be positive")
+	}
+	if c.healthCheckTimeout <= 0 {
+		return errors.New("health-check-timeout must be positive")
+	}
+	if c.dohTimeout <= 0 {
+		return errors.New("doh-timeout must be positive")
+	}
+	if c.dohMaxIdleConns <= 0 {
+		return errors.New("doh-max-idle-conns must be positive")
+	}
+	if c.dohIdleConnTimeout <= 0 {
+		return errors.New("doh-idle-conn-timeout must be positive")
+	}
+	if c.dohTLSHandshakeTimeout <= 0 {
+		return errors.New("doh-tls-handshake-timeout must be positive")
+	}
+	return nil
+}
+
+func parseTLSMinVersion(s string) (uint16, error) {
+	switch strings.TrimSpace(s) {
+	case "1.2", "12", "TLS1.2":
+		return tls.VersionTLS12, nil
+	case "1.3", "13", "TLS1.3":
+		return tls.VersionTLS13, nil
+	default:
+		return 0, fmt.Errorf("expected 1.2 or 1.3, got %q", s)
+	}
+}
+
+func (c *config) transportOptions() transportOptions {
+	return transportOptions{
+		dialTimeout:           c.upstreamDialTimeout,
+		tlsHandshakeTimeout:   c.upstreamTLSHandshakeTimeout,
+		responseHeaderTimeout: c.upstreamResponseHeaderTimeout,
+		idleConnTimeout:       c.upstreamIdleConnTimeout,
+		maxIdleConns:          c.upstreamMaxIdleConns,
+		maxIdleConnsPerHost:   c.upstreamMaxIdleConnsPerHost,
+		keepAlive:             c.upstreamKeepAlive,
+		expectContinueTimeout: c.upstreamExpectContinueTimeout,
+		http2:                 c.upstreamHTTP2,
+		tlsServerName:         c.upstreamServerName,
+		failoverCooldown:      c.upstreamFailoverCooldown,
+		failoverMaxCooldown:   c.upstreamFailoverMaxCooldown,
+		dialStagger:           c.upstreamDialStagger,
+		healthCheckEnabled:    c.healthCheckEnabled,
+		healthCheckInterval:   c.healthCheckInterval,
+		healthCheckTimeout:    c.healthCheckTimeout,
+	}
+}
+
+func (c *config) dohOptions() dohOptions {
+	return dohOptions{
+		timeout:             c.dohTimeout,
+		maxIdleConns:        c.dohMaxIdleConns,
+		idleConnTimeout:     c.dohIdleConnTimeout,
+		tlsHandshakeTimeout: c.dohTLSHandshakeTimeout,
+	}
 }
 
 func splitList(s string) []string {
@@ -309,7 +534,7 @@ func splitList(s string) []string {
 func run(cfg *config) error {
 	source := cfg.echConfigList
 	if cfg.fetchFromDNS {
-		list, err := fetchECHSource(cfg.dohURL, cfg.echDNSName)
+		list, err := fetchECHSourceWithOptions(cfg.dohURL, cfg.echDNSName, cfg.dohOptions())
 		if err != nil {
 			return err
 		}
@@ -323,8 +548,9 @@ func run(cfg *config) error {
 	}
 
 	transport := newECHTransport(cfg.upstream, echConfigList, log.Printf)
-	connectAddrs, addrSource := resolveConnectAddrs(
-		cfg.upstream.Hostname(), upstreamPort(cfg.upstream), cfg.upstreamAddr, cfg.hostsPaths)
+	transport.Configure(cfg.transportOptions())
+	connectAddrs, addrSource := resolveConnectAddrsWithList(
+		cfg.upstream.Hostname(), upstreamPort(cfg.upstream), cfg.upstreamAddr, cfg.upstreamAddrs, cfg.hostsPaths)
 	transport.connectAddrs = connectAddrs
 	transport.addrSource = addrSource
 	handler := newProxyHandler(cfg, transport, log.Printf)
@@ -332,8 +558,11 @@ func run(cfg *config) error {
 	srv := &http.Server{
 		Addr:              cfg.listen,
 		Handler:           handler,
-		ReadHeaderTimeout: 15 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		ReadHeaderTimeout: cfg.readHeaderTimeout,
+		ReadTimeout:       cfg.readTimeout,
+		WriteTimeout:      cfg.writeTimeout,
+		IdleTimeout:       cfg.idleTimeout,
+		MaxHeaderBytes:    cfg.maxHeaderBytes,
 	}
 
 	ln, err := net.Listen("tcp", cfg.listen)
@@ -343,7 +572,7 @@ func run(cfg *config) error {
 
 	var inbound *inboundTLS
 	if cfg.tlsCert != "" {
-		in, err := newInboundTLS(cfg.tlsCert, cfg.tlsKey, cfg.sniAllow)
+		in, err := newInboundTLSWithMinVersion(cfg.tlsCert, cfg.tlsKey, cfg.sniAllow, cfg.tlsMinVersion)
 		if err != nil {
 			ln.Close()
 			return err
@@ -391,6 +620,7 @@ func run(cfg *config) error {
 	if cfg.echRefresh > 0 {
 		go refreshECHConfigs(ctx, cfg, transport)
 	}
+	transport.startHealthChecks(ctx)
 
 	// reloads rebuilds the upstream-side state from the config file. The inbound
 	// listener keeps running so existing connections are not dropped; only new
@@ -417,11 +647,12 @@ func run(cfg *config) error {
 			return err
 		case <-ctx.Done():
 			log.Printf("shutting down")
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), state.cfg.shutdownTimeout)
 			if err := srv.Shutdown(shutdownCtx); err != nil {
 				srv.Close()
 			}
 			cancel()
+			state.transport.stopHealthChecks()
 			state.transport.CloseIdleConnections()
 			return nil
 		case <-reloadCh:
@@ -451,7 +682,7 @@ func refreshECHConfigs(ctx context.Context, cfg *config, transport *echTransport
 			return
 		case <-ticker.C:
 		}
-		source, err := fetchECHSource(cfg.dohURL, cfg.echDNSName)
+		source, err := fetchECHSourceWithOptions(cfg.dohURL, cfg.echDNSName, cfg.dohOptions())
 		if err != nil {
 			log.Printf("ECH refresh failed, keeping current config: %v", err)
 			continue
@@ -470,10 +701,18 @@ func refreshECHConfigs(ctx context.Context, cfg *config, transport *echTransport
 // fetchECHSource fetches and parses the ECHConfigList published in name's DNS
 // HTTPS record via the given DoH endpoint.
 func fetchECHSource(dohURL, name string) ([]echConfig, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	return fetchECHSourceWithOptions(dohURL, name, defaultDoHOptions())
+}
+
+func fetchECHSourceWithOptions(dohURL, name string, opts dohOptions) ([]echConfig, error) {
+	timeout := opts.timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	raw, err := fetchECHConfigListDNS(ctx, dohURL, name)
+	raw, err := fetchECHConfigListDNSWithOptions(ctx, dohURL, name, opts)
 	if err != nil {
 		return nil, fmt.Errorf("fetch ECH config from DNS for %s: %w", name, err)
 	}

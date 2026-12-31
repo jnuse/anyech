@@ -4,9 +4,11 @@
 # Produces, under $OUT:
 #   anyech.exe                      the binary
 #   anyech.conf                     DoH configuration, ready to edit
+#   anyech.conf.example             full annotated reference config
 #   setup-cert.ps1                  certificate generate/install/uninstall
 #   mkcert.exe                      local CA tool used by the script
 #   README.md                       usage notes
+#   service_examples.md             WinSW Windows service example
 #   SHA256SUMS.txt                  checksums
 #   anyech-<version>-windows-amd64.zip   the above, zipped
 #
@@ -59,15 +61,17 @@ echo "    mkcert.exe verified"
 
 echo "==> copying packaging files"
 cp "$PKG/anyech.conf"     "$OUT/anyech.conf"
+cp "$ROOT/anyech.conf.example" "$OUT/anyech.conf.example"
 cp "$PKG/setup-cert.ps1"  "$OUT/setup-cert.ps1"
 cp "$PKG/README.md"       "$OUT/README.md"
+cp "$ROOT/service_examples.md" "$OUT/service_examples.md"
 
 echo "==> checksums"
 (cd "$OUT" && sha256sum anyech.exe mkcert.exe > SHA256SUMS.txt)
 
 echo "==> zipping ${NAME}.zip"
 (cd "$OUT" && zip -q -9 "${NAME}.zip" \
-  anyech.exe anyech.conf setup-cert.ps1 mkcert.exe README.md SHA256SUMS.txt)
+  anyech.exe anyech.conf anyech.conf.example setup-cert.ps1 mkcert.exe README.md service_examples.md SHA256SUMS.txt)
 
 echo "==> done"
 (cd "$OUT" && ls -l)

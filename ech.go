@@ -171,7 +171,7 @@ func validateECHConfig(ec echConfig) error {
 		return fmt.Errorf("ECH outer SNI is too long (%d bytes, max 255)", len(ec.PublicName))
 	}
 	if len(ec.PublicKey) == 0 {
-		return errors.New("ECH HPKE public key is required; set -hpke-public-key")
+		return errors.New("ECH HPKE public key is required; set hpke-public-key")
 	}
 	if ec.KEMID == hpkeKEM_X25519_HKDF_SHA256 && len(ec.PublicKey) != x25519PublicKeyLen {
 		return fmt.Errorf("ECH HPKE public key for X25519 must be %d bytes, got %d", x25519PublicKeyLen, len(ec.PublicKey))

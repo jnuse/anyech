@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 )
 
 // settingKind says how a reload treats a given setting.
@@ -37,6 +38,16 @@ func settingsForReload() []setting {
 		// Listener-bound: the socket cannot change without rebinding it.
 		{name: "listen", kind: settingRestart, reason: "the listening socket is already bound",
 			get: func(c *config) any { return c.listen }},
+		{name: "read-header-timeout", kind: settingRestart, reason: "the HTTP server is already serving",
+			get: func(c *config) any { return c.readHeaderTimeout }},
+		{name: "read-timeout", kind: settingRestart, reason: "the HTTP server is already serving",
+			get: func(c *config) any { return c.readTimeout }},
+		{name: "write-timeout", kind: settingRestart, reason: "the HTTP server is already serving",
+			get: func(c *config) any { return c.writeTimeout }},
+		{name: "idle-timeout", kind: settingRestart, reason: "the HTTP server is already serving",
+			get: func(c *config) any { return c.idleTimeout }},
+		{name: "max-header-bytes", kind: settingRestart, reason: "the HTTP server is already serving",
+			get: func(c *config) any { return c.maxHeaderBytes }},
 
 		// The inbound TLS settings are swapped in place: the listener keeps its
 		// socket, and the certificate and allow list are published atomically for
@@ -76,6 +87,56 @@ func settingsForReload() []setting {
 			}},
 		{name: "trusted-proxies", kind: settingHot,
 			get: func(c *config) any { return c.trustedProxies }},
+		{name: "upstream-addrs", kind: settingHot,
+			get: func(c *config) any { return c.upstreamAddrs }},
+		{name: "hosts-file", kind: settingHot,
+			get: func(c *config) any { return c.hostsPaths }},
+		{name: "tls-min-version", kind: settingHot,
+			get: func(c *config) any { return c.tlsMinVersion }},
+		{name: "access-log", kind: settingHot,
+			get: func(c *config) any { return c.accessLog }},
+		{name: "shutdown-timeout", kind: settingHot,
+			get: func(c *config) any { return c.shutdownTimeout }},
+		{name: "upstream-dial-timeout", kind: settingHot,
+			get: func(c *config) any { return c.upstreamDialTimeout }},
+		{name: "upstream-tls-handshake-timeout", kind: settingHot,
+			get: func(c *config) any { return c.upstreamTLSHandshakeTimeout }},
+		{name: "upstream-response-header-timeout", kind: settingHot,
+			get: func(c *config) any { return c.upstreamResponseHeaderTimeout }},
+		{name: "upstream-idle-conn-timeout", kind: settingHot,
+			get: func(c *config) any { return c.upstreamIdleConnTimeout }},
+		{name: "upstream-max-idle-conns", kind: settingHot,
+			get: func(c *config) any { return c.upstreamMaxIdleConns }},
+		{name: "upstream-max-idle-conns-per-host", kind: settingHot,
+			get: func(c *config) any { return c.upstreamMaxIdleConnsPerHost }},
+		{name: "upstream-keepalive", kind: settingHot,
+			get: func(c *config) any { return c.upstreamKeepAlive }},
+		{name: "upstream-expect-continue-timeout", kind: settingHot,
+			get: func(c *config) any { return c.upstreamExpectContinueTimeout }},
+		{name: "upstream-http2", kind: settingHot,
+			get: func(c *config) any { return c.upstreamHTTP2 }},
+		{name: "upstream-server-name", kind: settingHot,
+			get: func(c *config) any { return c.upstreamServerName }},
+		{name: "upstream-failover-cooldown", kind: settingHot,
+			get: func(c *config) any { return c.upstreamFailoverCooldown }},
+		{name: "upstream-failover-max-cooldown", kind: settingHot,
+			get: func(c *config) any { return c.upstreamFailoverMaxCooldown }},
+		{name: "upstream-dial-stagger", kind: settingHot,
+			get: func(c *config) any { return c.upstreamDialStagger }},
+		{name: "health-check-enabled", kind: settingHot,
+			get: func(c *config) any { return c.healthCheckEnabled }},
+		{name: "health-check-interval", kind: settingHot,
+			get: func(c *config) any { return c.healthCheckInterval }},
+		{name: "health-check-timeout", kind: settingHot,
+			get: func(c *config) any { return c.healthCheckTimeout }},
+		{name: "doh-timeout", kind: settingHot,
+			get: func(c *config) any { return c.dohTimeout }},
+		{name: "doh-max-idle-conns", kind: settingHot,
+			get: func(c *config) any { return c.dohMaxIdleConns }},
+		{name: "doh-idle-conn-timeout", kind: settingHot,
+			get: func(c *config) any { return c.dohIdleConnTimeout }},
+		{name: "doh-tls-handshake-timeout", kind: settingHot,
+			get: func(c *config) any { return c.dohTLSHandshakeTimeout }},
 	}
 }
 
@@ -124,6 +185,10 @@ func formatSetting(v any) string {
 		return fmt.Sprintf("%t", x)
 	case int:
 		return fmt.Sprintf("%d", x)
+	case uint16:
+		return fmt.Sprintf("%d", x)
+	case time.Duration:
+		return x.String()
 	case nil:
 		return "<unset>"
 	case []string:
@@ -150,6 +215,16 @@ func pinnedConfig(cur, new *config) *config {
 		switch s.name {
 		case "listen":
 			out.listen = cur.listen
+		case "read-header-timeout":
+			out.readHeaderTimeout = cur.readHeaderTimeout
+		case "read-timeout":
+			out.readTimeout = cur.readTimeout
+		case "write-timeout":
+			out.writeTimeout = cur.writeTimeout
+		case "idle-timeout":
+			out.idleTimeout = cur.idleTimeout
+		case "max-header-bytes":
+			out.maxHeaderBytes = cur.maxHeaderBytes
 		}
 	}
 	return &out

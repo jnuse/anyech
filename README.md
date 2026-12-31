@@ -24,7 +24,7 @@ actually publishes.
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [Usage](#usage)
-  - [Flags](#flags)
+  - [Configuration options](#configuration-options)
   - [How the effective ECH config is assembled](#how-the-effective-ech-config-is-assembled)
   - [Self-healing when the upstream rotates its key](#self-healing-when-the-upstream-rotates-its-key)
 - [Configuration file](#configuration-file)
@@ -33,6 +33,7 @@ actually publishes.
 - [Deployment recipes](#deployment-recipes)
   - [Fronting a private DoH endpoint](#fronting-a-private-doh-endpoint)
   - [Two-hop deployment with inbound TLS termination](#two-hop-deployment-with-inbound-tls-termination)
+  - [Service integration](#service-integration)
 - [How it works](#how-it-works)
 - [Security notes](#security-notes)
 - [Limitations](#limitations)
@@ -50,11 +51,13 @@ actually publishes.
   request.
 - **Independent overrides.** Replace the outer SNI and/or the HPKE public key in
   every config, or synthesize a config from scratch.
-- **Address pinning.** Resolve the upstream through `-upstream-addr` or the hosts
-  file, avoiding the plaintext DNS lookup that would leak the real name ECH is
-  protecting.
+- **Address pinning.** Resolve the upstream through `upstream-addr`, `upstream-addrs`,
+  or the hosts file, avoiding the plaintext DNS lookup that would leak the real
+  name ECH is protecting.
 - **Sticky multi-address failover.** A working address stays in use until it
-  breaks; then the next one is tried, wrapping around the list.
+  breaks; then the next one is tried, wrapping around the list. Failed addresses
+  are temporarily deprioritized (never permanently blacklisted), and multiple
+  addresses are dialled in a staggered parallel race.
 - **Inbound TLS termination.** Optional, with a strict SNI allow list and
   HTTP/2 support — for the two-hop shape where a browser talks plain HTTPS to
   anyech.
@@ -81,11 +84,11 @@ go build -o anyech .
 
 ### With a release version
 
-The version is injected at link time and printed by `-version`:
+The version is injected at link time and printed by `anyech version`:
 
 ```sh
 go build -trimpath -ldflags "-s -w -X main.version=0.0.1" -o anyech .
-./anyech -version
+./anyech version
 # anyech 0.0.1
 ```
 
@@ -106,10 +109,18 @@ explicit version. The bundle is reproducible locally with
 
 ## Quick start
 
-Proxy to a host whose ECH config is published in DNS:
+Create an `anyech.conf` next to the executable:
+
+```ini
+listen = 127.0.0.1:8080
+upstream = https://tls-ech.dev
+ech-from-dns = true
+```
+
+Start it:
 
 ```sh
-anyech -upstream https://tls-ech.dev -ech-from-dns
+anyech
 ```
 
 The proxy now listens on `127.0.0.1:8080` and forwards every request to
@@ -125,33 +136,69 @@ binding all interfaces would expose an open relay.
 ## Usage
 
 ```
-anyech [-config file] -upstream https://host [flags]
+anyech
+anyech check
 anyech reload
+anyech version
 ```
 
-### Flags
+anyech is configured exclusively through the `anyech.conf` file next to the
+executable. There are no configuration command-line flags; the only arguments are
+the `reload` and `version` subcommands.
 
-Flags override values from the config file.
+### Configuration options
 
-| Flag | Description |
+Every option below lives in `anyech.conf` (key names are the long names without
+any leading dash). See [`anyech.conf.example`](anyech.conf.example) for a fully
+annotated Chinese reference.
+
+| Key | Description |
 | --- | --- |
-| `-listen` | Address to listen on for inbound requests (default `127.0.0.1:8080`). |
-| `-upstream` | Upstream URL to forward every request to, e.g. `https://example.com`. Must be `https`. Its hostname is the inner (real) SNI and the forwarded `Host`. **Required.** |
-| `-upstream-path` | Fixed path to request upstream, replacing the inbound path (e.g. `/dns-query`). Needed when the upstream serves exactly one route. |
-| `-upstream-addr` | Connect to this `host:port` instead of resolving the upstream name. Avoids a plaintext DNS lookup. |
-| `-tls-cert` | PEM certificate for the inbound listener; enables HTTPS. Requires `-tls-key`. |
-| `-tls-key` | PEM private key for the inbound listener. Requires `-tls-cert`. |
-| `-sni-allow` | Comma-separated SNI names accepted on the inbound listener. Strongly recommended when terminating TLS: without it anyech completes a handshake for *any* name pointed at it. |
-| `-trusted-proxies` | Comma-separated CIDRs whose inbound `X-Forwarded-*` headers are believed. Values from anywhere else are discarded. |
-| `-ech-config-list` | Base64 `ECHConfigList` to use as the source config (e.g. the `ech` value from a DNS `HTTPS`/`SVCB` record). |
-| `-ech-from-dns` | Fetch the source `ECHConfigList` from the upstream's DNS `HTTPS` record over DoH. Mutually exclusive with `-ech-config-list`. |
-| `-ech-refresh` | Re-fetch the `ECHConfigList` from DNS at this interval (e.g. `5m`). Requires `-ech-from-dns`. `0` disables. |
-| `-doh` | DNS-over-HTTPS resolver endpoint for `-ech-from-dns` (default `https://cloudflare-dns.com/dns-query`; must be `https`). |
-| `-ech-dns-name` | Name to query for the `HTTPS` record (default: the upstream host). |
-| `-outer-sni` | Override the ECH outer SNI (`public_name`) sent in cleartext. |
-| `-hpke-public-key` | Override the ECH HPKE public key (base64). |
-| `-config` | Config file path (default: `anyech.conf` next to the executable). |
-| `-version` | Print the build version and exit. |
+| `listen` | Address to listen on for inbound requests (default `127.0.0.1:8080`). |
+| `upstream` | Upstream URL to forward every request to, e.g. `https://example.com`. Must be `https`. Its hostname is the inner (real) SNI and the forwarded `Host`. **Required.** |
+| `upstream-path` | Fixed path to request upstream, replacing the inbound path (e.g. `/dns-query`). Needed when the upstream serves exactly one route. |
+| `upstream-addr` | Connect to this `host:port` instead of resolving the upstream name. Avoids a plaintext DNS lookup. |
+| `upstream-addrs` | Comma-separated `host:port` list for sticky failover; takes precedence over `upstream-addr`. |
+| `hosts-file` | Hosts file used before system DNS (default: the system hosts file). |
+| `tls-cert` | PEM certificate for the inbound listener; enables HTTPS. Requires `tls-key`. |
+| `tls-key` | PEM private key for the inbound listener. Requires `tls-cert`. |
+| `tls-min-version` | Minimum inbound TLS version, `1.2` or `1.3` (default `1.3`). |
+| `sni-allow` | Comma-separated SNI names accepted on the inbound listener. Strongly recommended when terminating TLS: without it anyech completes a handshake for *any* name pointed at it. |
+| `trusted-proxies` | Comma-separated CIDRs whose inbound `X-Forwarded-*` headers are believed. Values from anywhere else are discarded. |
+| `read-header-timeout` | Inbound HTTP `ReadHeaderTimeout` (default `15s`; `0` disables). |
+| `read-timeout` | Inbound HTTP `ReadTimeout` (default `0`, disabled). |
+| `write-timeout` | Inbound HTTP `WriteTimeout` (default `0`, disabled). |
+| `idle-timeout` | Inbound HTTP `IdleTimeout` (default `120s`; `0` disables). |
+| `max-header-bytes` | Inbound HTTP `MaxHeaderBytes` (default `1048576`). |
+| `shutdown-timeout` | Graceful shutdown timeout (default `15s`). |
+| `upstream-dial-timeout` | Per-address TCP connect timeout (default `10s`). |
+| `upstream-tls-handshake-timeout` | Upstream TLS handshake timeout (default `10s`). |
+| `upstream-response-header-timeout` | Wait for upstream response headers (default `0`, disabled). |
+| `upstream-idle-conn-timeout` | Upstream idle connection timeout (default `90s`). |
+| `upstream-max-idle-conns` | Upstream `MaxIdleConns` (default `100`). |
+| `upstream-max-idle-conns-per-host` | Upstream `MaxIdleConnsPerHost` (default `16`). |
+| `upstream-keepalive` | Upstream TCP keepalive interval (default `30s`). |
+| `upstream-expect-continue-timeout` | Upstream `ExpectContinueTimeout` (default `1s`). |
+| `upstream-http2` | Enable HTTP/2 to upstream (default `true`). |
+| `upstream-server-name` | Override the upstream TLS `ServerName`/SNI used for verification (default: upstream host). |
+| `upstream-failover-cooldown` | Base cooldown for a failed address (default `30s`; `0` disables cooldown, failures still advance the sticky address). |
+| `upstream-failover-max-cooldown` | Maximum exponential backoff cooldown for repeated failures (default `10m`). |
+| `upstream-dial-stagger` | Delay before starting the next address in the staggered parallel dial race (default `250ms`; `0` starts all addresses immediately). |
+| `health-check-enabled` | Enable background probes for pinned upstream addresses (default `false`). |
+| `health-check-interval` | Interval between background probes (default `30s`). |
+| `health-check-timeout` | Timeout for each background probe (default `5s`). |
+| `doh-timeout` | DoH HTTP client timeout (default `10s`). |
+| `doh-max-idle-conns` | DoH `MaxIdleConns` (default `4`). |
+| `doh-idle-conn-timeout` | DoH `IdleTimeout` (default `60s`). |
+| `doh-tls-handshake-timeout` | DoH TLS handshake timeout (default `10s`). |
+| `access-log` | Log one access line per request with status, duration, upstream address, and client cancellation. |
+| `ech-config-list` | Base64 `ECHConfigList` to use as the source config (e.g. the `ech` value from a DNS `HTTPS`/`SVCB` record). |
+| `ech-from-dns` | Fetch the source `ECHConfigList` from the upstream's DNS `HTTPS` record over DoH. Mutually exclusive with `ech-config-list`. |
+| `ech-refresh` | Re-fetch the `ECHConfigList` from DNS at this interval (e.g. `5m`). Requires `ech-from-dns`. `0` disables. |
+| `doh` | DNS-over-HTTPS resolver endpoint for `ech-from-dns` (default `https://cloudflare-dns.com/dns-query`; must be `https`). |
+| `ech-dns-name` | Name to query for the `HTTPS` record (default: the upstream host). |
+| `outer-sni` | Override the ECH outer SNI (`public_name`) sent in cleartext. |
+| `hpke-public-key` | Override the ECH HPKE public key (base64). |
 
 Base64 input accepts the standard and URL-safe alphabets, with or without
 padding.
@@ -159,27 +206,27 @@ padding.
 ### How the effective ECH config is assembled
 
 1. The **source** config list comes from exactly one of:
-   - `-ech-from-dns`: the `ech` SvcParam of the upstream's DNS `HTTPS` record,
+   - `ech-from-dns`: the `ech` SvcParam of the upstream's DNS `HTTPS` record,
      fetched over DoH;
-   - `-ech-config-list`: a base64 list supplied directly;
+   - `ech-config-list`: a base64 list supplied directly;
    - neither, in which case a single config is synthesized with `config_id = 0`,
      the `DHKEM(X25519, HKDF-SHA256)` KEM, and the `HKDF-SHA256` KDF with the
      `AES-128-GCM` and `ChaCha20Poly1305` AEADs.
-2. `-outer-sni` and `-hpke-public-key`, when set, replace the corresponding field
+2. `outer-sni` and `hpke-public-key`, when set, replace the corresponding field
    in **every** config. This is what lets you DNS-fetch the real key and
    `config_id` while fronting a different outer SNI.
 3. The result must end up with a non-empty outer SNI and HPKE public key, so when
-   no source list is supplied, both `-outer-sni` and `-hpke-public-key` are
+   no source list is supplied, both `outer-sni` and `hpke-public-key` are
    required.
 
 Two caveats worth knowing:
 
-> **`-ech-from-dns` reveals the upstream name to the resolver.** The DoH lookup is
+> **`ech-from-dns` reveals the upstream name to the resolver.** The DoH lookup is
 > explicit and opt-in; Go's standard library does not auto-discover ECH from DNS.
 
 > **The from-scratch path uses `config_id = 0`.** A server selects its decryption
 > key by `config_id`, and most publish something else, so to force ECH against
-> them you need their real `-ech-config-list` and should override only the field
+> them you need their real `ech-config-list` and should override only the field
 > you actually need.
 
 ### Self-healing when the upstream rotates its key
@@ -195,7 +242,7 @@ anyech handles this two ways:
    once, so no request fails. If the list is empty, the server has stated it does
    not support ECH for this name, and the request fails closed with `502` rather
    than downgrading to a plaintext SNI.
-2. **Periodic refresh (opt-in).** `-ech-refresh 5m` re-reads the DoH record and
+2. **Periodic refresh (opt-in).** `ech-refresh = 5m` re-reads the DoH record and
    installs a changed list, retiring idle connections negotiated with the old one.
    This avoids paying the reject-then-retry handshake after each rotation. A
    failed refresh keeps the current config, so a resolver outage cannot take the
@@ -206,8 +253,8 @@ body is untouched and never needs replaying.
 
 ## Configuration file
 
-Instead of a long command line, anyech reads `anyech.conf` from the directory
-holding the executable. Flags still work and take precedence over file values.
+anyech reads `anyech.conf` from the directory holding the executable. The file is
+required; there are no configuration flags.
 
 ```ini
 listen = 127.0.0.1:8080
@@ -218,8 +265,8 @@ doh = https://223.5.5.5/dns-query
 ```
 
 Format: one `key = value` per line, `#` starts a comment, blank lines are ignored,
-and values may be quoted. Keys are the long flag names without the leading dash.
-See [`anyech.conf.example`](anyech.conf.example) for every option.
+and values may be quoted. See [`anyech.conf.example`](anyech.conf.example) for
+every option.
 
 ## Live reload
 
@@ -231,8 +278,11 @@ anyech reload
 
 A PID file (`anyech.pid`) next to the executable lets `reload` find the process.
 The marker is a file rather than a signal because `SIGHUP` does not exist on
-Windows. Reload replays the original command line, so flags keep their precedence
-over file values. A config that fails to load leaves the running server untouched.
+Windows. Reload re-reads the same `anyech.conf`. A config that fails to load
+leaves the running server untouched.
+
+Before reloading, `anyech check` validates the config, TLS material, ECH config,
+and (when configured) DoH lookup without binding a port or changing running state.
 
 Reload prints one line per changed setting stating whether it was applied, so you
 never have to guess.
@@ -244,21 +294,26 @@ values:
 | Setting | Notes |
 | --- | --- |
 | `upstream` | Also re-resolves its address. |
-| `upstream-path`, `upstream-addr` | |
+| `upstream-path`, `upstream-addr`, `upstream-addrs`, `hosts-file` | |
 | `ech-from-dns`, `ech-config-list`, `ech-dns-name`, `ech-refresh`, `doh` | The ECH config is re-fetched and re-validated as on startup. |
 | `outer-sni`, `hpke-public-key` | |
 | `trusted-proxies` | Affects new requests immediately. |
-| `tls-cert`, `tls-key` | New handshakes get the new certificate; existing connections keep theirs. |
+| `tls-cert`, `tls-key`, `tls-min-version` | New handshakes get the new certificate/version policy; existing connections keep theirs. |
 | `sni-allow` | New handshakes are checked against the new list. |
+| `access-log`, `shutdown-timeout` | |
+| Upstream/DoH timeout and connection-pool settings | New upstream connections/DoH requests use the new values. |
+| `upstream-failover-cooldown`, `upstream-failover-max-cooldown`, `upstream-dial-stagger` | New dials use the new failover policy. |
+| `health-check-enabled`, `health-check-interval`, `health-check-timeout` | Background health probes restart with the new settings. |
 
-**Requires a restart** — exactly one setting:
+**Requires a restart** — listener/HTTP-server construction settings:
 
 | Setting | Why |
 | --- | --- |
-| `listen` | The socket is already bound. Changing it means closing and re-binding, which drops every open connection. Restart the process instead. |
+| `listen` | The socket is already bound. Changing it means closing and re-binding, which drops every open connection. |
+| `read-header-timeout`, `read-timeout`, `write-timeout`, `idle-timeout`, `max-header-bytes` | These are installed on the already-running `http.Server`. |
 
-The unapplied `listen` change is *not* forgotten: every subsequent `reload`
-reports it again, so it cannot silently look like it took effect.
+Unapplied restart-only changes are *not* forgotten: every subsequent `reload`
+reports them again, so they cannot silently look like they took effect.
 
 Example output for a port change plus one hot change:
 
@@ -274,6 +329,8 @@ Three properties are worth spelling out:
 - **Reload affects new connections only.** Requests in flight keep the connection
   and certificate they hold. Idle upstream connections negotiated with the old
   config are closed so they are re-established with the new one.
+- **Reload validates first.** `anyech check` performs the same config, TLS,
+  ECH, and DoH validation without binding a port or changing running state.
 - **Reload is all-or-nothing.** If the new certificate cannot be loaded, or the
   new `upstream`/ECH configuration fails validation, nothing is applied: the error
   is reported, the previous configuration keeps serving, and no setting is logged
@@ -292,7 +349,7 @@ By default the upstream hostname is resolved by the system resolver. That lookup
 is plaintext DNS, so it reveals the real name even though ECH hides it from the
 TLS handshake. anyech resolves in this order:
 
-1. `-upstream-addr host:port` (explicit)
+1. `upstream-addr = host:port` (explicit)
 2. the system hosts file (`/etc/hosts`, or `%SystemRoot%\System32\drivers\etc\hosts`
    on Windows)
 3. the system resolver
@@ -315,9 +372,20 @@ anyech: upstream address 203.0.113.1:443 failed: dial tcp ...: i/o timeout; tryi
 
 With `203.0.113.1, 198.51.100.2, 2001:db8::3` the sequence is therefore
 1 → 1 → 1 ... until 1 breaks, then 2 → 2 → 2 ... until it breaks, then 3, then back
-to 1. A recovered address is picked up again on the next round — no restart and no
-manual reset. Each address is attempted at most once per connection, so an
-upstream whose addresses are all down fails the request instead of looping.
+to 1. A failed address is temporarily deprioritized for
+`upstream-failover-cooldown` (default 30s), with exponential backoff up to
+`upstream-failover-max-cooldown` (default 10m) for repeated failures. It is never
+permanently blacklisted: after the cooldown it rejoins the rotation, and an
+optional background health check (`health-check-enabled`) can clear its failure
+state sooner. A recovered address is picked up again without a restart or manual
+reset. Each address is attempted at most once per connection, so an upstream
+whose addresses are all down fails the request instead of looping.
+
+Multiple addresses are dialled in a staggered parallel race: the sticky address
+starts immediately and each subsequent address starts after
+`upstream-dial-stagger` (default 250ms), so a hanging address cannot hold the
+request for the full dial timeout while a healthy address exists. The first
+successful handshake wins and the remaining attempts are cancelled.
 
 TLS still verifies the certificate against the real upstream name, so pinning
 cannot weaken authentication.
@@ -328,13 +396,15 @@ cannot weaken authentication.
 
 Two-hop shape, TLS terminated at anyech, inbound SNI pinned:
 
-```sh
-anyech -listen :8443 \
-  -upstream https://crypto.cloudflare.com \
-  -upstream-path / \
-  -tls-cert cert.pem -tls-key key.pem \
-  -sni-allow anyech.example \
-  -ech-from-dns -ech-refresh 5m
+```ini
+listen = :8443
+upstream = https://crypto.cloudflare.com
+upstream-path = /
+tls-cert = cert.pem
+tls-key = key.pem
+sni-allow = anyech.example
+ech-from-dns = true
+ech-refresh = 5m
 ```
 
 ### Two-hop deployment with inbound TLS termination
@@ -347,43 +417,56 @@ browser --HTTPS(plaintext SNI)--> anyech (TLS terminated) --HTTP--> anyech --> H
 
 That requires:
 
-- `-tls-cert` / `-tls-key` to terminate the inbound TLS leg, and
-- `-sni-allow` to pin the plaintext SNI to the names you actually serve.
+- `tls-cert` / `tls-key` to terminate the inbound TLS leg, and
+- `sni-allow` to pin the plaintext SNI to the names you actually serve.
 
 The inbound listener speaks HTTP/2 as well as HTTP/1.1. `X-Forwarded-Proto` is
-preserved across hops only from `-trusted-proxies`; `X-Forwarded-For` is appended
+preserved across hops only from `trusted-proxies`; `X-Forwarded-For` is appended
 to, never taken from, an untrusted peer.
 
 ### More examples
 
-```sh
+```ini
 # Config list supplied directly (the "ech" value from a DNS HTTPS record)
-anyech -upstream https://tls-ech.dev -ech-config-list 'AEn+DQBF...AAA='
-
-# Same config, but front a different public name
-anyech -upstream https://tls-ech.dev \
-  -ech-config-list 'AEn+DQBF...AAA=' \
-  -outer-sni public.tls-ech.dev
-
-# Synthesize a config from just the outer SNI and HPKE key (config_id = 0 server)
-anyech -upstream https://example.internal \
-  -outer-sni public.example \
-  -hpke-public-key 'AViB1Bo+...Jig='
+upstream = https://tls-ech.dev
+ech-config-list = AEn+DQBF...AAA=
 ```
+
+```ini
+# Same config, but front a different public name
+upstream = https://tls-ech.dev
+ech-config-list = AEn+DQBF...AAA=
+outer-sni = public.tls-ech.dev
+```
+
+```ini
+# Synthesize a config from just the outer SNI and HPKE key (config_id = 0 server)
+upstream = https://example.internal
+outer-sni = public.example
+hpke-public-key = AViB1Bo+...Jig=
+```
+
+### Service integration
+
+A ready-to-use Windows service example using WinSW lives in
+[`service_examples.md`](service_examples.md). The key point is that
+`anyech reload` uses `anyech.pid` and `anyech.pid.reload` next to the executable,
+so the service account must be able to write to that directory.
 
 ## How it works
 
 | File | Responsibility |
 | --- | --- |
-| `main.go` | Entry point, flag/config resolution, wiring, periodic ECH refresh. |
+| `main.go` | Entry point, config loading/validation, wiring, periodic ECH refresh. |
 | `proxy.go` | `echTransport`: custom `DialTLSContext`, mandatory-ECH assertion, retry-config adoption, sticky address failover, and the `ReverseProxy` handler. |
 | `ech.go` | `ECHConfigList` parsing, validation, and construction (including overrides and from-scratch synthesis). |
 | `wire.go` | Minimal TLS presentation-language reader/writer for the ECH wire format. |
 | `dns.go` | DoH lookup of `HTTPS` (type 65) records and `ech` SvcParam extraction. |
-| `hosts.go` | Address resolution: `-upstream-addr` → hosts file → system resolver, with IPv4-first ordering. |
+| `hosts.go` | Address resolution: `upstream-addr`/`upstream-addrs` → hosts file → system resolver, with IPv4-first ordering. |
 | `tlsin.go` | Inbound TLS policy: SNI allow list and certificate, reloadable via an atomic snapshot. |
 | `configfile.go` | `key = value` config file parsing. |
 | `reload.go` / `reloadstate.go` / `reloaddiff.go` | Marker-file reload, and the table classifying each setting as hot or restart-bound. |
+| `service_examples.md` | Windows service integration with WinSW. |
 | `process_unix.go` / `process_windows.go` | Cross-platform process liveness probing. |
 
 ## Security notes
@@ -396,15 +479,17 @@ anyech -upstream https://example.internal \
   therefore the real upstream name — through an intermediary.
 - **Pinning cannot weaken authentication.** TLS always verifies the certificate
   against the real upstream name, whatever address is dialled.
-- **Inbound TLS is not an open terminator.** With `-sni-allow` set, handshakes for
+- **Inbound TLS is not an open terminator.** With `sni-allow` set, handshakes for
   other names are refused, and a handshake without SNI is refused too unless an IP
   literal appears in the allow list. An allow list that yields no usable names is a
   startup *and* reload error rather than "allow everything".
 - **Forwarded headers are opt-in.** `X-Forwarded-*` is only believed from
-  `-trusted-proxies`; from any other peer the values are dropped.
+  `trusted-proxies`; from any other peer the values are dropped.
 
 ## Limitations
 
+- **Configuration is file-only.** anyech reads `anyech.conf` next to the
+  executable; there are no configuration command-line flags.
 - **Windows builds are amd64 only.** The release bundle is not produced for
   arm64.
 - **`listen` cannot be reloaded.** The socket is already bound; restart to change

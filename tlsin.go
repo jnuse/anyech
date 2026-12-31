@@ -34,6 +34,9 @@ type inboundTLS struct {
 type inboundPolicy struct {
 	cert *tls.Certificate
 
+	// minVersion is the minimum TLS version accepted on the inbound listener.
+	minVersion uint16
+
 	// allow holds lowercased allowed SNI values. nil means "any".
 	allow map[string]bool
 
@@ -45,7 +48,11 @@ type inboundPolicy struct {
 var errSNINotAllowed = errors.New("inbound SNI not allowed")
 
 func newInboundTLS(certFile, keyFile string, allow []string) (*inboundTLS, error) {
-	p, err := loadInboundPolicy(certFile, keyFile, allow)
+	return newInboundTLSWithMinVersion(certFile, keyFile, allow, tls.VersionTLS13)
+}
+
+func newInboundTLSWithMinVersion(certFile, keyFile string, allow []string, minVersion uint16) (*inboundTLS, error) {
+	p, err := loadInboundPolicyWithMinVersion(certFile, keyFile, allow, minVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -67,11 +74,18 @@ func newInboundTLSFromPolicy(p *inboundPolicy) *inboundTLS {
 // place the allow list is interpreted, so a reload cannot accept something
 // startup would have rejected.
 func loadInboundPolicy(certFile, keyFile string, allow []string) (*inboundPolicy, error) {
+	return loadInboundPolicyWithMinVersion(certFile, keyFile, allow, tls.VersionTLS13)
+}
+
+func loadInboundPolicyWithMinVersion(certFile, keyFile string, allow []string, minVersion uint16) (*inboundPolicy, error) {
+	if minVersion == 0 {
+		minVersion = tls.VersionTLS13
+	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("load inbound certificate: %w", err)
 	}
-	p := &inboundPolicy{cert: &cert}
+	p := &inboundPolicy{cert: &cert, minVersion: minVersion}
 	// nil means "no allow list was configured, accept any name". A non-nil but
 	// empty list means one *was* configured and yielded nothing usable, which
 	// must be an error: treating it as "accept any" would silently turn a
@@ -103,7 +117,11 @@ func loadInboundPolicy(certFile, keyFile string, allow []string) (*inboundPolicy
 // certificate path, an allow list with no usable names) leaves the previous
 // configuration serving traffic rather than failing open or closed.
 func (t *inboundTLS) Reload(certFile, keyFile string, allow []string) error {
-	p, err := loadInboundPolicy(certFile, keyFile, allow)
+	return t.ReloadWithMinVersion(certFile, keyFile, allow, tls.VersionTLS13)
+}
+
+func (t *inboundTLS) ReloadWithMinVersion(certFile, keyFile string, allow []string, minVersion uint16) error {
+	p, err := loadInboundPolicyWithMinVersion(certFile, keyFile, allow, minVersion)
 	if err != nil {
 		return err
 	}
@@ -126,8 +144,12 @@ func (t *inboundTLS) current() *inboundPolicy { return t.policy.Load() }
 // two callbacks cannot produce a handshake that was authorised under one policy
 // and served under another.
 func (t *inboundTLS) config() *tls.Config {
+	minVersion := uint16(tls.VersionTLS13)
+	if p := t.current(); p != nil && p.minVersion != 0 {
+		minVersion = p.minVersion
+	}
 	return &tls.Config{
-		MinVersion: tls.VersionTLS13,
+		MinVersion: minVersion,
 		// "h2" must be listed explicitly: net/http only wires up HTTP/2 for a
 		// Server that has a TLSConfig when NextProtos contains it.
 		NextProtos: []string{"h2", "http/1.1"},
@@ -137,7 +159,7 @@ func (t *inboundTLS) config() *tls.Config {
 				return nil, fmt.Errorf("%w: %q", errSNINotAllowed, hello.ServerName)
 			}
 			return &tls.Config{
-				MinVersion:   tls.VersionTLS13,
+				MinVersion:   p.minVersion,
 				NextProtos:   []string{"h2", "http/1.1"},
 				Certificates: []tls.Certificate{*p.cert},
 			}, nil

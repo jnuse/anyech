@@ -12,9 +12,11 @@
 | --- | --- |
 | `anyech.exe` | 主程序 |
 | `anyech.conf` | 配置，**使用前必须改 `upstream`** |
+| `anyech.conf.example` | 带中文注释的完整配置参考 |
 | `setup-cert.ps1` | 证书生成 / 安装信任 / 卸载，三合一 |
 | `mkcert.exe` | 本地 CA 工具（由 setup-cert.ps1 调用） |
 | `README.md` | 本文件 |
+| `service_examples.md` | WinSW Windows 服务集成示例 |
 
 ## 三步上手
 
@@ -28,6 +30,9 @@ upstream = https://你的私有DoH域名
 
 其余项通常不用动。`ech-dns-name = crypto.cloudflare.com` 保留即可
 —— Cloudflare 全网共用同一套 ECH key，DoH 域名本身不发布记录。
+
+所有配置都只通过 `anyech.conf` 完成，不再提供配置命令行选项。
+`anyech.conf.example` 是带中文注释的完整配置参考，列出了全部可选配置项。
 
 ### 2. 生成并安装证书
 
@@ -44,6 +49,8 @@ cd <本目录>
 
 ### 3. 启动 anyech
 
+前台运行：
+
 ```powershell
 .\anyech.exe
 ```
@@ -53,6 +60,9 @@ cd <本目录>
 ```
 anyech: listening on 127.0.0.1:8080 (https), forwarding to https://... with mandatory ECH
 ```
+
+如果希望注册为 Windows 服务，可使用 WinSW（见同目录的
+`service_examples.md`）。
 
 ### 4. 配置浏览器
 
@@ -84,6 +94,14 @@ https://localhost:8080/dns-query
 
 ## 改了配置后热重载
 
+先校验配置（不绑定端口、不影响正在运行的服务）：
+
+```powershell
+.\anyech.exe check
+```
+
+再热重载：
+
 ```powershell
 .\anyech.exe reload
 ```
@@ -100,15 +118,19 @@ https://localhost:8080/dns-query
 | `ech-from-dns`、`ech-config-list`、`ech-dns-name`、`ech-refresh`、`doh` | ECH 配置会重新拉取并重新校验 |
 | `outer-sni`、`hpke-public-key` | |
 | `trusted-proxies` | |
+| `upstream-addrs`、`hosts-file`、`upstream-failover-cooldown`、`upstream-dial-stagger` | |
+| 上游/DoH 超时与连接池参数 | 新建连接/查询使用新值 |
 
-`tls-cert`、`tls-key`、`sni-allow` 也是**热生效**的：证书和白名单会原子替换，
-下一次握手就用新配置，已有连接保持自己协商到的证书。
+`tls-cert`、`tls-key`、`sni-allow`、`tls-min-version` 也是**热生效**的：
+证书、版本策略和白名单会原子替换，下一次握手就用新配置，已有连接保持自己
+协商到的证书。
 
-**只有一项必须重启**：
+**以下项目必须重启**：
 
 | 配置项 | 原因 |
 | --- | --- |
 | `listen` | 端口已经绑定，改端口意味着关掉再绑，会断开所有连接 |
+| `read-header-timeout`、`read-timeout`、`write-timeout`、`idle-timeout`、`max-header-bytes` | 这些参数已经安装在运行中的 HTTP Server 上 |
 
 没生效的改动**不会被忘记**：之后每次 `reload` 都会再提示一次，所以不会出现
 「改了口但看起来生效了」的情况。

@@ -92,6 +92,13 @@ func lookupHosts(name string, paths []string) (string, bool) {
 // resolver leaks the name in plaintext DNS, which is why pinning is worth
 // supporting at all.
 func resolveConnectAddrs(host, port, override string, hostsPaths []string) (addrs []string, source string) {
+	return resolveConnectAddrsWithList(host, port, override, nil, hostsPaths)
+}
+
+func resolveConnectAddrsWithList(host, port, override string, explicit []string, hostsPaths []string) (addrs []string, source string) {
+	if len(explicit) > 0 {
+		return append([]string(nil), explicit...), "upstream-addrs"
+	}
 	if override != "" {
 		return []string{override}, "upstream-addr"
 	}
@@ -111,6 +118,8 @@ func describeAddrSource(src string) string {
 	switch src {
 	case "upstream-addr":
 		return "-upstream-addr"
+	case "upstream-addrs":
+		return "-upstream-addrs"
 	case "hosts":
 		return "hosts file"
 	case "dns":

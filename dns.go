@@ -19,21 +19,52 @@ const svcParamKeyECH = 5
 
 const defaultDoHURL = "https://cloudflare-dns.com/dns-query"
 
-// dohClient is used for ECH config lookups. It deliberately does not use
-// http.DefaultClient: that one honours ProxyFromEnvironment, so in an
-// environment with an HTTP proxy configured the DoH query (and therefore the
+// dohOptions tunes the DNS-over-HTTPS client used for ECH config lookups.
+type dohOptions struct {
+	timeout             time.Duration
+	maxIdleConns        int
+	idleConnTimeout     time.Duration
+	tlsHandshakeTimeout time.Duration
+}
+
+func defaultDoHOptions() dohOptions {
+	return dohOptions{
+		timeout:             10 * time.Second,
+		maxIdleConns:        4,
+		idleConnTimeout:     60 * time.Second,
+		tlsHandshakeTimeout: 10 * time.Second,
+	}
+}
+
+// newDoHClient builds the client used for ECH config lookups. It deliberately
+// does not use http.DefaultClient: that one honours ProxyFromEnvironment, so in
+// an environment with an HTTP proxy configured the DoH query (and therefore the
 // real upstream name) would be sent through the proxy instead of straight to
 // the resolver.
-var dohClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		Proxy:                 nil,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          4,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: time.Second,
-	},
+func newDoHClient(opts dohOptions) *http.Client {
+	if opts.timeout <= 0 {
+		opts.timeout = 10 * time.Second
+	}
+	if opts.maxIdleConns <= 0 {
+		opts.maxIdleConns = 4
+	}
+	if opts.idleConnTimeout <= 0 {
+		opts.idleConnTimeout = 60 * time.Second
+	}
+	if opts.tlsHandshakeTimeout <= 0 {
+		opts.tlsHandshakeTimeout = 10 * time.Second
+	}
+	return &http.Client{
+		Timeout: opts.timeout,
+		Transport: &http.Transport{
+			Proxy:                 nil,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          opts.maxIdleConns,
+			IdleConnTimeout:       opts.idleConnTimeout,
+			TLSHandshakeTimeout:   opts.tlsHandshakeTimeout,
+			ExpectContinueTimeout: time.Second,
+		},
+	}
 }
 
 var errDNSParse = errors.New("malformed DNS message")
@@ -42,6 +73,10 @@ var errDNSParse = errors.New("malformed DNS message")
 // given DNS-over-HTTPS endpoint and returns the serialized ECHConfigList carried
 // in its "ech" SvcParam.
 func fetchECHConfigListDNS(ctx context.Context, dohURL, name string) ([]byte, error) {
+	return fetchECHConfigListDNSWithOptions(ctx, dohURL, name, defaultDoHOptions())
+}
+
+func fetchECHConfigListDNSWithOptions(ctx context.Context, dohURL, name string, opts dohOptions) ([]byte, error) {
 	query, err := buildHTTPSQuery(name)
 	if err != nil {
 		return nil, err
@@ -55,7 +90,9 @@ func fetchECHConfigListDNS(ctx context.Context, dohURL, name string) ([]byte, er
 	req.Header.Set("Accept", "application/dns-message")
 	req.Header.Set("User-Agent", "anyech")
 
-	resp, err := dohClient.Do(req)
+	client := newDoHClient(opts)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

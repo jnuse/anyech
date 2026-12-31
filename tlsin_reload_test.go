@@ -154,7 +154,7 @@ func TestInboundTLSReloadRejectsBadInput(t *testing.T) {
 	}
 	// A list that yields no usable names is a configuration error, exactly as at
 	// startup. (A nil list is a legitimate "accept any name", matching startup.)
-	// Mirror the real call path, which splits the flag value before reloading.
+	// Mirror the real call path, which splits the config value before reloading.
 	if err := in.Reload(aCert, aKey, splitList("  , ,")); err == nil {
 		t.Fatal("Reload should fail when the allow list has no usable names")
 	}

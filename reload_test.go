@@ -17,13 +17,16 @@ func writeConfig(t *testing.T, dir, body string) string {
 	return path
 }
 
-// parseFileConfig parses a config the way the server does, from the config file
-// plus a (possibly empty) argument list.
-func parseFileConfig(t *testing.T, path string, args ...string) *config {
+// parseFileConfig parses a config the way the server does, from the config file.
+func parseFileConfig(t *testing.T, path string) *config {
 	t.Helper()
-	cfg, err := parseConfig(append([]string{"-config", path}, args...))
+	fc, err := loadConfigFile(path)
 	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
+		t.Fatalf("loadConfigFile: %v", err)
+	}
+	cfg, err := configFromFile(fc, path)
+	if err != nil {
+		t.Fatalf("configFromFile: %v", err)
 	}
 	return cfg
 }
@@ -168,16 +171,17 @@ func TestPinnedConfigAdoptsInboundTLS(t *testing.T) {
 	}
 }
 
-// TestOnlyListenNeedsRestart pins the final contract: exactly one setting cannot
-// be reloaded.
-func TestOnlyListenNeedsRestart(t *testing.T) {
+// TestRestartOnlySettings pins the listener-bound contract. Only socket and
+// HTTP-server construction settings require a restart; everything else is hot.
+func TestRestartOnlySettings(t *testing.T) {
 	var restart []string
 	for _, s := range settingsForReload() {
 		if s.kind == settingRestart {
 			restart = append(restart, s.name)
 		}
 	}
-	if len(restart) != 1 || restart[0] != "listen" {
-		t.Fatalf("restart-only settings = %v, want exactly [listen]", restart)
+	want := []string{"listen", "read-header-timeout", "read-timeout", "write-timeout", "idle-timeout", "max-header-bytes"}
+	if strings.Join(restart, ",") != strings.Join(want, ",") {
+		t.Fatalf("restart-only settings = %v, want %v", restart, want)
 	}
 }
