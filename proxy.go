@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"sort"
@@ -106,6 +107,10 @@ type echTransport struct {
 
 	// addrSource records where connectAddr came from, for logging.
 	addrSource string
+
+	// trace records a continuous, detailed runtime log when configured. A nil
+	// tracer is valid and disables every trace call site.
+	trace *tracer
 }
 
 func newECHTransport(upstream *url.URL, echConfigList []byte, logf func(string, ...any)) *echTransport {
@@ -242,15 +247,20 @@ func (t *echTransport) tryAddrs(ctx context.Context, network string, addrs []str
 		idx := order[0]
 		a := addrs[idx]
 		start := time.Now()
+		id := t.trace.Begin(traceCatUpstream, "connect", map[string]any{
+			"addr": a, "idx": idx, "hedge": false, "candidates": 1,
+		})
 		conn, err := t.dialAndHandshake(ctx, network, a)
 		if err == nil {
 			t.recordAddrSuccess(idx, time.Since(start))
+			t.trace.EndErr(traceCatUpstream, "connect", id, map[string]any{"addr": a}, nil, start)
 			t.logf("upstream address %s connected", a)
 			return conn, nil
 		}
 		if ctx.Err() == nil {
 			t.recordAddrFailure(idx, a, err)
 		}
+		t.trace.EndErr(traceCatUpstream, "connect", id, map[string]any{"addr": a, "canceled": ctx.Err() != nil}, err, start)
 		return nil, err
 	}
 
@@ -297,8 +307,16 @@ func (t *echTransport) tryAddrs(ctx context.Context, network string, addrs []str
 		inFlight++
 		started++
 		a := addrs[idx]
+		// Snapshot the counters the dialer goroutine reports: the loop keeps
+		// mutating them, so reading them from the goroutine would race.
+		hedged := started > 1
+		startedAt := started
 		go func() {
 			attemptStart := time.Now()
+			id := t.trace.Begin(traceCatUpstream, "connect", map[string]any{
+				"addr": a, "idx": idx, "hedge": hedged,
+				"candidates": len(order), "started": startedAt,
+			})
 			conn, err := t.dialAndHandshake(attemptCtx, network, a)
 			duration := time.Since(attemptStart)
 			if conn != nil && attemptCtx.Err() != nil {
@@ -306,6 +324,9 @@ func (t *echTransport) tryAddrs(ctx context.Context, network string, addrs []str
 				conn = nil
 				err = attemptCtx.Err()
 			}
+			t.trace.EndErr(traceCatUpstream, "connect", id, map[string]any{
+				"addr": a, "hedge": hedged,
+			}, err, attemptStart)
 			results <- result{idx: idx, addr: a, conn: conn, err: err, duration: duration}
 		}()
 		armHedge(idx)
@@ -346,11 +367,23 @@ func (t *echTransport) tryAddrs(ctx context.Context, network string, addrs []str
 		case <-hedgeCh:
 			hedgeTimer = nil
 			hedgeCh = nil
+			t.trace.Instant(traceCatUpstream, "hedge_fire", map[string]any{
+				"waited":  durationString(time.Since(start)),
+				"started": started,
+				"reason":  "primary_silent",
+			})
 			startNext()
 		case r := <-results:
 			inFlight--
 			if r.err == nil {
 				t.recordAddrSuccess(r.idx, r.duration)
+				t.trace.Instant(traceCatUpstream, "winner", map[string]any{
+					"addr":       r.addr,
+					"hedged":     started > 1,
+					"started":    started,
+					"candidates": len(order),
+					"total":      durationString(time.Since(start)),
+				})
 				if started > 1 {
 					t.logf("upstream address %s won dial race (duration=%s, started=%d, candidates=%d)",
 						r.addr, time.Since(start).Round(time.Millisecond), started, len(order))
@@ -448,10 +481,23 @@ func (t *echTransport) recordAddrFailure(idx int, addr string, err error) {
 		}
 	}
 	more := n > 1
+	var cooldown time.Duration
+	var failCount int
+	if idx >= 0 && idx < n {
+		cooldown = t.cooldownUntil[idx].Sub(now)
+		failCount = t.failCount[idx]
+	}
 	t.mu.Unlock()
 	if more {
 		t.logf("upstream address %s failed: %v; trying next", addr, err)
 	}
+	t.trace.Instant(traceCatUpstream, "addr_failed", map[string]any{
+		"addr":       addr,
+		"idx":        idx,
+		"fail_count": failCount,
+		"cooldown":   durationString(cooldown),
+		"err":        err.Error(),
+	})
 }
 
 // growAddrStateLocked resizes per-address bookkeeping slices to n. The caller
@@ -649,7 +695,13 @@ func (t *echTransport) dialAndHandshake(ctx context.Context, network, addr strin
 		}
 		dialer = &d
 	}
+	// The connect and handshake phases are traced separately: a hanging TCP
+	// connect and a hanging TLS handshake have different causes, and only the
+	// split makes that visible in the file.
+	connectStart := time.Now()
+	cid := t.trace.Begin(traceCatUpstream, "tcp_connect", map[string]any{"addr": addr})
 	conn, err := dialer.DialContext(ctx, network, addr)
+	t.trace.EndErr(traceCatUpstream, "tcp_connect", cid, map[string]any{"addr": addr}, err, connectStart)
 	if err != nil {
 		return nil, err
 	}
@@ -665,11 +717,37 @@ func (t *echTransport) dialAndHandshake(ctx context.Context, network, addr strin
 	}
 	hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	if err := tlsConn.HandshakeContext(hctx); err != nil {
+
+	hsStart := time.Now()
+	hid := t.trace.Begin(traceCatUpstream, "tls_handshake", map[string]any{"addr": addr})
+	err = tlsConn.HandshakeContext(hctx)
+	if err != nil {
 		conn.Close()
+		t.trace.EndErr(traceCatUpstream, "tls_handshake", hid, map[string]any{"addr": addr}, err, hsStart)
 		return nil, err
 	}
+	st := tlsConn.ConnectionState()
+	t.trace.End(traceCatUpstream, "tls_handshake", hid, map[string]any{
+		"addr":    addr,
+		"ok":      true,
+		"tls":     tlsVersionName(st.Version),
+		"alpn":    st.NegotiatedProtocol,
+		"ech":     st.ECHAccepted,
+		"elapsed": durationString(time.Since(hsStart)),
+	})
 	return tlsConn, nil
+}
+
+// tlsVersionName renders a TLS version for the trace.
+func tlsVersionName(v uint16) string {
+	switch v {
+	case tls.VersionTLS12:
+		return "TLS1.2"
+	case tls.VersionTLS13:
+		return "TLS1.3"
+	default:
+		return fmt.Sprintf("0x%04x", v)
+	}
 }
 
 // adoptRetryConfig installs an ECHConfigList supplied by the upstream. The list
@@ -703,6 +781,7 @@ func (t *echTransport) install(list []byte) bool {
 	old := t.rt
 	t.rt = t.newTransportLocked(list)
 	t.mu.Unlock()
+	t.trace.Instant(traceCatECH, "ech_install", map[string]any{"bytes": len(list)})
 
 	// Retire connections negotiated with the previous config so the new one takes
 	// effect; in-flight requests keep their existing connection.
@@ -869,15 +948,22 @@ func (t *echTransport) probeAllAddrs(parent context.Context, timeout time.Durati
 		go func() {
 			ctx, cancel := context.WithTimeout(parent, timeout)
 			defer cancel()
+			start := time.Now()
+			probeID := t.trace.Begin(traceCatHealth, "probe", map[string]any{"addr": addr, "idx": i})
 			conn, err := t.dialAndHandshake(ctx, "tcp", addr)
 			if err == nil {
 				conn.Close()
 				t.markAddrHealthy(i)
+				t.trace.End(traceCatHealth, "probe", probeID, map[string]any{
+					"addr": addr, "ok": true, "elapsed": durationString(time.Since(start)),
+				})
 				return
 			}
 			if parent.Err() != nil {
+				t.trace.EndErr(traceCatHealth, "probe", probeID, map[string]any{"addr": addr, "canceled": true}, err, start)
 				return
 			}
+			t.trace.EndErr(traceCatHealth, "probe", probeID, map[string]any{"addr": addr}, err, start)
 			t.recordAddrFailure(i, addr, err)
 		}()
 	}
@@ -945,6 +1031,12 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter 
 // newProxyHandler builds the reverse proxy handler. Every request is forwarded to
 // the fixed upstream over the mandatory-ECH transport.
 func newProxyHandler(cfg *config, rt http.RoundTripper, logger func(string, ...any)) http.Handler {
+	return newProxyHandlerTraced(cfg, rt, logger, nil)
+}
+
+// newProxyHandlerTraced is newProxyHandler with runtime tracing. A nil tracer
+// disables tracing without changing behaviour.
+func newProxyHandlerTraced(cfg *config, rt http.RoundTripper, logger func(string, ...any), tr *tracer) http.Handler {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(cfg.upstream)
@@ -972,20 +1064,131 @@ func newProxyHandler(cfg *config, rt http.RoundTripper, logger func(string, ...a
 			http.Error(w, "anyech: upstream request failed", http.StatusBadGateway)
 		},
 	}
-	if !cfg.accessLog {
+	if tr == nil && !cfg.accessLog {
 		return rp
 	}
+	if tr == nil {
+		// Access logging without tracing: keep the original single-line output.
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			rp.ServeHTTP(rec, r)
+			upstream := ""
+			if t, ok := rt.(*echTransport); ok {
+				upstream = t.activeConnectAddr()
+			}
+			logger("access: %s %s status=%d duration=%s upstream=%s canceled=%t",
+				r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond), upstream, r.Context().Err() != nil)
+		})
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		reqID := tr.Begin(traceCatHTTP, "request", func() map[string]any {
+			a := map[string]any{
+				"method": r.Method,
+				"path":   r.URL.RequestURI(),
+				"proto":  r.Proto,
+				"client": r.RemoteAddr,
+				"host":   r.Host,
+			}
+			if tr.IncludeHeaders() {
+				a["req_headers"] = redactHeaders(r.Header)
+			}
+			return a
+		}())
+
+		// The client trace records what the HTTP client decided: whether a
+		// pooled connection was reused, when the first byte of the response
+		// arrived, and whether TLS was actually re-negotiated. Without it a
+		// stalled pool is indistinguishable from a slow upstream.
+		trCtx := httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+			GetConn: func(hostPort string) {
+				tr.Event(int64(reqID), traceCatUpstream, "get_conn", map[string]any{"host": hostPort})
+			},
+			GotConn: func(info httptrace.GotConnInfo) {
+				tr.Event(int64(reqID), traceCatUpstream, "got_conn", map[string]any{
+					"reused":   info.Reused,
+					"was_idle": info.WasIdle,
+					"idle":     durationString(info.IdleTime),
+					"remote":   info.Conn.RemoteAddr().String(),
+				})
+			},
+			ConnectStart: func(network, addr string) {
+				tr.Event(int64(reqID), traceCatUpstream, "connect_start", map[string]any{"network": network, "addr": addr})
+			},
+			ConnectDone: func(network, addr string, err error) {
+				a := map[string]any{"network": network, "addr": addr}
+				if err != nil {
+					a["err"] = err.Error()
+				}
+				tr.Event(int64(reqID), traceCatUpstream, "connect_done", a)
+			},
+			TLSHandshakeStart: func() {
+				tr.Event(int64(reqID), traceCatUpstream, "client_tls_start", nil)
+			},
+			TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+				a := map[string]any{"tls": tlsVersionName(cs.Version), "ech": cs.ECHAccepted, "alpn": cs.NegotiatedProtocol}
+				if err != nil {
+					a["err"] = err.Error()
+				}
+				tr.Event(int64(reqID), traceCatUpstream, "client_tls_done", a)
+			},
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				a := map[string]any{}
+				if info.Err != nil {
+					a["err"] = info.Err.Error()
+				}
+				tr.Event(int64(reqID), traceCatHTTP, "wrote_request", a)
+			},
+			GotFirstResponseByte: func() {
+				tr.Event(int64(reqID), traceCatHTTP, "first_byte", map[string]any{
+					"ttfb": durationString(time.Since(start)),
+				})
+			},
+		})
+		r = r.WithContext(trCtx)
+
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		rp.ServeHTTP(rec, r)
+
 		upstream := ""
 		if t, ok := rt.(*echTransport); ok {
 			upstream = t.activeConnectAddr()
 		}
-		logger("access: %s %s status=%d duration=%s upstream=%s canceled=%t",
-			r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond), upstream, r.Context().Err() != nil)
+		canceled := r.Context().Err() != nil
+		endArgs := map[string]any{
+			"method":   r.Method,
+			"path":     r.URL.RequestURI(),
+			"status":   rec.status,
+			"canceled": canceled,
+			"upstream": upstream,
+		}
+		if tr.IncludeHeaders() {
+			endArgs["resp_headers"] = redactHeaders(rec.Header())
+		}
+		tr.EndErr(traceCatHTTP, "request", reqID, endArgs, nil, start)
+
+		if cfg.accessLog {
+			logger("access: %s %s status=%d duration=%s upstream=%s canceled=%t",
+				r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond), upstream, canceled)
+		}
 	})
+}
+
+// redactHeaders copies headers for the trace, masking the values that must never
+// end up in a log file even when header recording is switched on.
+func redactHeaders(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		switch strings.ToLower(k) {
+		case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key":
+			out[k] = "<redacted>"
+		default:
+			out[k] = strings.Join(v, ", ")
+		}
+	}
+	return out
 }
 
 // setForwardedHeaders sets X-Forwarded-* on the outbound request, trusting values

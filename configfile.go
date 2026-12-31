@@ -66,6 +66,15 @@ type fileConfig struct {
 	HealthCheckInterval *time.Duration
 	HealthCheckTimeout  *time.Duration
 
+	// Continuous runtime tracing.
+	TraceLog           *bool
+	TraceLogDir        *string
+	TraceLogMaxSize    *string
+	TraceLogMaxFiles   *int
+	TraceLogFlush      *time.Duration
+	TraceLogHeaders    *bool
+	TraceLogCategories *string
+
 	// DoH client tuning.
 	DohTimeout             *time.Duration
 	DohMaxIdleConns        *int
@@ -238,6 +247,20 @@ func (fc *fileConfig) set(key, val string) error {
 		return duration(&fc.HealthCheckInterval)
 	case "health-check-timeout":
 		return duration(&fc.HealthCheckTimeout)
+	case "trace-log":
+		return boolean(&fc.TraceLog)
+	case "trace-log-dir":
+		str(&fc.TraceLogDir)
+	case "trace-log-max-size":
+		str(&fc.TraceLogMaxSize)
+	case "trace-log-max-files":
+		return integer(&fc.TraceLogMaxFiles)
+	case "trace-log-flush-interval":
+		return duration(&fc.TraceLogFlush)
+	case "trace-log-headers":
+		return boolean(&fc.TraceLogHeaders)
+	case "trace-log-categories":
+		str(&fc.TraceLogCategories)
 	case "doh-timeout":
 		return duration(&fc.DohTimeout)
 	case "doh-max-idle-conns":

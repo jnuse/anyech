@@ -23,6 +23,57 @@ type runtimeState struct {
 	// inbound is nil when the listener is plain HTTP; then no inbound TLS
 	// settings can change either.
 	inbound *inboundTLS
+
+	// trace is the live tracer. It is replaced on reload when tracing is switched
+	// on or off, and reconfigured in place otherwise.
+	trace *tracer
+}
+
+// tracer returns the runtime tracer, tolerating a state that has no transport
+// yet (as in tests that exercise the config path only). A nil tracer is a valid
+// disabled tracer.
+func (rs *runtimeState) tracer() *tracer {
+	if rs == nil {
+		return nil
+	}
+	if rs.trace != nil {
+		return rs.trace
+	}
+	if rs.transport != nil {
+		return rs.transport.trace
+	}
+	return nil
+}
+
+// applyTraceConfig reconciles the live tracer with the newly parsed settings. It
+// returns the tracer the rebuilt transport should use. Switching tracing off
+// closes the file; switching it on opens one. Failing to open the file aborts the
+// reload so the operator learns about it instead of silently tracing nothing.
+func (rs *runtimeState) applyTraceConfig(cfg *traceConfig) (*tracer, error) {
+	cur := rs.tracer()
+	if cfg == nil || !cfg.enabled {
+		if cur != nil {
+			cur.Instant(traceCatTrace, "trace_stopped", map[string]any{"path": cur.Path()})
+			cur.Close()
+			rs.trace = nil
+			log.Printf("runtime tracing stopped")
+		}
+		return nil, nil
+	}
+	if cur == nil {
+		tr, err := newTracer(*cfg)
+		if err != nil {
+			return nil, err
+		}
+		rs.trace = tr
+		log.Printf("tracing to %s", tr.Path())
+		return tr, nil
+	}
+	if err := cur.Reconfigure(*cfg); err != nil {
+		return nil, err
+	}
+	rs.trace = cur
+	return cur, nil
 }
 
 // errNeedsRestart marks a reload that parsed fine but changed only settings the
@@ -104,13 +155,19 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 
 	// Build the replacement before touching the live state, so a bad config
 	// leaves the server exactly as it was.
+	newTrace, err := rs.applyTraceConfig(newCfg.trace)
+	if err != nil {
+		return fmt.Errorf("reload trace log: %w", err)
+	}
+
 	newTransport := newECHTransport(newCfg.upstream, echConfigList, log.Printf)
+	newTransport.trace = newTrace
 	newTransport.Configure(newCfg.transportOptions())
 	connectAddrs, addrSource := resolveConnectAddrsWithList(
 		newCfg.upstream.Hostname(), upstreamPort(newCfg.upstream), newCfg.upstreamAddr, newCfg.upstreamAddrs, newCfg.hostsPaths)
 	newTransport.connectAddrs = connectAddrs
 	newTransport.addrSource = addrSource
-	newHandler := newProxyHandler(newCfg, newTransport, log.Printf)
+	newHandler := newProxyHandlerTraced(newCfg, newTransport, log.Printf, newTransport.trace)
 
 	oldTransport := rs.transport
 	rs.transport = newTransport
@@ -132,6 +189,14 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 	for _, note := range diff.notes {
 		log.Printf("%s", note)
 	}
+
+	rs.tracer().Instant(traceCatReload, "reload_transport_swapped", map[string]any{
+		"upstream":    newCfg.upstream.Redacted(),
+		"addrs":       connectAddrs,
+		"addr_source": addrSource,
+		"applied":     diff.applied,
+		"restart":     diff.restart,
+	})
 
 	log.Printf("reloaded: forwarding to %s, upstream address %s (via %s)",
 		newCfg.upstream.Redacted(), strings.Join(connectAddrs, ", "), describeAddrSource(addrSource))

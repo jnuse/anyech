@@ -30,6 +30,7 @@ actually publishes.
 - [Configuration file](#configuration-file)
 - [Live reload](#live-reload)
 - [Upstream address pinning and failover](#upstream-address-pinning-and-failover)
+- [Runtime tracing](#runtime-tracing)
 - [Deployment recipes](#deployment-recipes)
   - [Fronting a private DoH endpoint](#fronting-a-private-doh-endpoint)
   - [Two-hop deployment with inbound TLS termination](#two-hop-deployment-with-inbound-tls-termination)
@@ -63,6 +64,10 @@ actually publishes.
   anyech.
 - **Live reload.** Every setting except the listening port can be changed without
   dropping connections, including the inbound certificate and SNI allow list.
+- **Continuous runtime tracing.** One switch writes a JSON Lines file next to
+  the executable recording every request, dial decision, handshake, ECH fetch,
+  reload and runtime sample, with begin/end pairs so a hang is visible as an
+  unmatched begin.
 - **Zero dependencies.** Standard library only.
 
 ## Requirements
@@ -183,6 +188,12 @@ annotated Chinese reference.
 | `upstream-server-name` | Override the upstream TLS `ServerName`/SNI used for verification (default: upstream host). |
 | `upstream-failover-cooldown` | Base cooldown for a failed address (default `30s`; `0` disables cooldown, failures still advance the sticky address). |
 | `upstream-failover-max-cooldown` | Maximum exponential backoff cooldown for repeated failures (default `10m`). |
+| `trace-log` | Enables the continuous trace file (default `false`). |
+| `trace-log-dir` | Trace directory; empty means next to the executable. |
+| `trace-log-max-size`, `trace-log-max-files` | Size limit per file and how many rotated slices to keep (default `64MB`, `5`). |
+| `trace-log-flush-interval` | How often buffered events reach the disk (default `200ms`). Begin and error events are always flushed promptly. |
+| `trace-log-headers` | Record request/response headers (default `false`; credentials are always redacted). |
+| `trace-log-categories` | `all`, or a comma list of `lifecycle, http, upstream, ech, reload, health, runtime`. |
 | `upstream-dial-hedge` | Minimum delay before starting a backup address when the primary has not answered (default `500ms`; actual delay is `max(hedge, 2 × learned handshake time)`; `0` hedges immediately). `upstream-dial-stagger` is accepted as a legacy alias. |
 | `health-check-enabled` | Enable background probes for pinned upstream addresses (default `false`). |
 | `health-check-interval` | Interval between background probes (default `30s`). |
@@ -304,6 +315,7 @@ values:
 | Upstream/DoH timeout and connection-pool settings | New upstream connections/DoH requests use the new values. |
 | `upstream-failover-cooldown`, `upstream-failover-max-cooldown`, `upstream-dial-hedge` | New dials use the new failover policy. |
 | `health-check-enabled`, `health-check-interval`, `health-check-timeout` | Background health probes restart with the new settings. |
+| `trace-log`, `trace-log-dir`, `trace-log-max-size`, `trace-log-max-files`, `trace-log-flush-interval`, `trace-log-headers`, `trace-log-categories` | Tracing starts, stops or is reconfigured; the current file is kept unless the directory changes. |
 
 **Requires a restart** — listener/HTTP-server construction settings:
 
@@ -399,6 +411,81 @@ every address on every connection:
 TLS still verifies the certificate against the real upstream name, so pinning
 cannot weaken authentication.
 
+## Runtime tracing
+
+The hardest failures to diagnose in a proxy are the ones that leave no trace: a
+request that hangs, an address that silently stops working, a pool that stops
+handing out connections. Counters and sampled summaries tend to miss exactly
+those moments, because by the time you read them the interesting window is gone.
+
+Turning on `trace-log` instead records what the process actually did, as it did
+it, into `anyech-trace-<timestamp>.jsonl` next to the executable:
+
+```ini
+trace-log = true
+```
+
+Every operation writes a begin event and, when it finishes, an end event sharing
+the same `id`. **A hung operation therefore leaves an unmatched begin at the end
+of the file, and that unmatched begin is the evidence of where it stopped** — no
+inference required. The file is also flushed every `trace-log-flush-interval`
+(default 200ms), so the events immediately preceding a crash are already on disk.
+
+What is recorded:
+
+| Category | Events |
+| --- | --- |
+| `lifecycle` | Startup (with the resolved config), shutdown begin/done/forced, server stop, sampled runtime counters. |
+| `http` | One `request` begin/end per inbound request with status, TTFB, outcome; `first_byte`, `wrote_request`, client cancels. |
+| `upstream` | Address selection, `tcp_connect`, `tls_handshake` (version, ALPN, `ech`), hedge firing, race winner, per-address failure with the cooldown applied, and `get_conn`/`got_conn` (reused or new). |
+| `ech` | DoH fetches with timing and outcome, config installs, adopted retry configs. |
+| `reload` | Reload requested, applied, failed, or needing a restart, with the changed settings. |
+| `health` | Each background probe and its result. |
+| `runtime` | Counters once a second: goroutines, heap, GC, file descriptors. |
+
+A line looks like this:
+
+```json
+{"ts":9123492,"cat":"upstream","tid":7,"ph":"E","name":"tcp_connect","id":41,"args":{"addr":"203.0.113.1:443","ok":false,"err":"i/o timeout","elapsed":"10.0s"}}
+```
+
+Inspect it three ways:
+
+```sh
+# 1. Read the failures in order
+grep '"ok":false' anyech-trace-*.jsonl
+
+# 2. What was in flight when it hung: begins whose id has no matching end.
+#    Whatever those ids name is what never returned.
+grep '"ph":"B"' anyech-trace-*.jsonl | jq -r '.id' | sort > begun
+jq -r 'select(.ph=="E") | .id' anyech-trace-*.jsonl | sort > ended
+comm -23 begun ended
+
+# 3. Or load the whole thing as a timeline in chrome://tracing / Perfetto
+jq -s . anyech-trace-*.jsonl > trace.json
+```
+
+Three guarantees make the file trustworthy:
+
+- **Loss is never silent.** Events queue in memory (8192 entries). If that ever
+  overflows, the count is written into the file itself as a `trace_overflow`
+  event and reported on stderr, so a gap is always visible rather than looking
+  like nothing happened.
+- **Writing failure is never silent.** A full disk or unwritable directory is
+  reported on stderr and counted in a `trace_write_failed`-visible metric rather
+  than quietly disabling tracing.
+- **The recorder reports its own cost.** A `trace_stats` event every second
+  carries event count, dropped count, queue depth and write errors, so "is
+tracing the problem?" is answered by the file itself.
+
+Headers are not recorded unless `trace-log-headers = true`, and even then
+`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key` and
+`api-key` are always written as `<redacted>`.
+
+Size: roughly 2KB per request. With the defaults (`64MB` x 5 slices) that is
+several hours of history, which is what makes it possible to enable tracing
+before a problem appears instead of after.
+
 ## Deployment recipes
 
 ### Fronting a private DoH endpoint
@@ -468,6 +555,7 @@ so the service account must be able to write to that directory.
 | --- | --- |
 | `main.go` | Entry point, config loading/validation, wiring, periodic ECH refresh. |
 | `proxy.go` | `echTransport`: custom `DialTLSContext`, mandatory-ECH assertion, retry-config adoption, sticky address failover, and the `ReverseProxy` handler. |
+| `trace.go`, `trace_runtime.go`, `trace_parse.go` | Continuous runtime tracing: event queue, file rotation, flushing, runtime sampling, and parsing of the `trace-log-*` settings. |
 | `ech.go` | `ECHConfigList` parsing, validation, and construction (including overrides and from-scratch synthesis). |
 | `wire.go` | Minimal TLS presentation-language reader/writer for the ECH wire format. |
 | `dns.go` | DoH lookup of `HTTPS` (type 65) records and `ech` SvcParam extraction. |
@@ -506,6 +594,8 @@ so the service account must be able to write to that directory.
 - **Upstream is fixed.** anyech forwards every request to one upstream; the
   inbound `Host` is not used for routing.
 - **PROXY protocol is not supported.**
+- **Tracing is not a metrics endpoint.** The trace file is meant for
+  post-mortem reading; there is no Prometheus/StatsD exporter.
 
 ## Development
 

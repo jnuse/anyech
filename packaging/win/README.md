@@ -178,3 +178,35 @@ listen = 127.0.0.1:9090
 .\setup-cert.ps1 uninstall
 ```
 然后重启浏览器。
+
+## 出问题时怎么查
+
+在 `anyech.conf` 里打开详细运行记录：
+
+```ini
+trace-log = true
+```
+
+改完执行 `anyech.exe reload` 立即生效，不需要重启服务。程序会在
+`anyech-service.exe` 同目录持续写入 `anyech-trace-<时间戳>.jsonl`，逐条记录
+请求、上游选路、TCP 连接、TLS 握手、ECH 拉取、reload、健康探测，以及每秒一次
+的 goroutine / 堆 / 句柄采样。
+
+服务卡住时不需要猜位置：每个操作都有一个开始事件和对应的结束事件（共用同一个
+`id`），**文件末尾没有配对结束事件的那一条，就是卡死的确切位置**。
+
+常用操作（PowerShell）：
+
+```powershell
+# 看所有失败
+Select-String -Path .\anyech-trace-*.jsonl -Pattern '"ok":false'
+
+# 看每秒的句柄/goroutine 曲线
+Select-String -Path .\anyech-trace-*.jsonl -Pattern '"name":"goroutines"'
+
+# 导出成时间轴，用 Chrome 打开 chrome://tracing 查看
+Get-Content .\anyech-trace-*.jsonl | Set-Content .\trace.jsonl
+```
+
+记录文件不会无限增长：单个文件默认 64MB 后切片，保留 5 个切片，更旧的自动
+删除。凭据类请求头（`authorization`、`cookie` 等）始终写成 `<redacted>`。

@@ -81,6 +81,9 @@ type config struct {
 	healthCheckInterval           time.Duration
 	healthCheckTimeout            time.Duration
 
+	// Continuous runtime tracing.
+	trace *traceConfig
+
 	// DoH client tuning.
 	dohTimeout             time.Duration
 	dohMaxIdleConns        int
@@ -110,6 +113,9 @@ const (
 	defaultHealthCheckEnabled            = false
 	defaultHealthCheckInterval           = 30 * time.Second
 	defaultHealthCheckTimeout            = 5 * time.Second
+	defaultTraceLogEnabled               = false
+	defaultTraceLogHeaders               = false
+	defaultTraceLogCategories            = "all"
 	defaultDohTimeout                    = 10 * time.Second
 	defaultDohMaxIdleConns               = 4
 	defaultDohIdleConnTimeout            = 60 * time.Second
@@ -211,6 +217,9 @@ func validateConfigInputs(cfg *config) error {
 		source = list
 	}
 	if _, err := buildECHConfigList(source, cfg.overrides); err != nil {
+		return err
+	}
+	if err := checkTraceWritable(cfg.trace); err != nil {
 		return err
 	}
 	return nil
@@ -328,6 +337,29 @@ func configFromFile(fc *fileConfig, path string) (*config, error) {
 	cfg.healthCheckEnabled = boolean(fc.HealthCheckEnabled, defaultHealthCheckEnabled)
 	cfg.healthCheckInterval = dur(fc.HealthCheckInterval, defaultHealthCheckInterval)
 	cfg.healthCheckTimeout = dur(fc.HealthCheckTimeout, defaultHealthCheckTimeout)
+
+	traceMaxSize := int64(defaultTraceMaxSize)
+	if v := str(fc.TraceLogMaxSize, ""); v != "" {
+		n, err := parseByteSize(v)
+		if err != nil {
+			return nil, fmt.Errorf("trace-log-max-size: %w", err)
+		}
+		traceMaxSize = n
+	}
+	cats, err := parseTraceCategories(str(fc.TraceLogCategories, defaultTraceLogCategories))
+	if err != nil {
+		return nil, err
+	}
+	cfg.trace = &traceConfig{
+		enabled:        boolean(fc.TraceLog, defaultTraceLogEnabled),
+		dir:            str(fc.TraceLogDir, ""),
+		maxSize:        traceMaxSize,
+		maxFiles:       num(fc.TraceLogMaxFiles, defaultTraceMaxFiles),
+		flushInterval:  dur(fc.TraceLogFlush, defaultTraceFlushEvery),
+		includeHeaders: boolean(fc.TraceLogHeaders, defaultTraceLogHeaders),
+		categories:     cats,
+		samplePeriod:   defaultTraceSamplePeriod,
+	}
 
 	cfg.dohTimeout = dur(fc.DohTimeout, defaultDohTimeout)
 	cfg.dohMaxIdleConns = num(fc.DohMaxIdleConns, defaultDohMaxIdleConns)
@@ -474,6 +506,17 @@ func validateNumericSettings(c *config) error {
 	if c.dohIdleConnTimeout <= 0 {
 		return errors.New("doh-idle-conn-timeout must be positive")
 	}
+	if c.trace != nil {
+		if c.trace.maxSize <= 0 {
+			return errors.New("trace-log-max-size must be positive")
+		}
+		if c.trace.maxFiles <= 0 {
+			return errors.New("trace-log-max-files must be positive")
+		}
+		if c.trace.flushInterval <= 0 {
+			return errors.New("trace-log-flush-interval must be positive")
+		}
+	}
 	if c.dohTLSHandshakeTimeout <= 0 {
 		return errors.New("doh-tls-handshake-timeout must be positive")
 	}
@@ -547,13 +590,53 @@ func run(cfg *config) error {
 		return err
 	}
 
+	tr, err := newTracer(*cfg.trace)
+	if err != nil {
+		// Tracing was asked for explicitly, so failing to open the file is an
+		// error rather than a silent downgrade to no trace.
+		return err
+	}
+	// state is created once the listener is up; until then the startup tracer is
+	// the live one. Closing through this closure means an exit closes whichever
+	// tracer a reload installed, not a stale one.
+	var state *runtimeState
+	if tr != nil {
+		defer func() {
+			if state != nil {
+				state.tracer().Close()
+				return
+			}
+			tr.Close()
+		}()
+		log.Printf("tracing to %s", tr.Path())
+	}
+
 	transport := newECHTransport(cfg.upstream, echConfigList, log.Printf)
+	transport.trace = tr
 	transport.Configure(cfg.transportOptions())
 	connectAddrs, addrSource := resolveConnectAddrsWithList(
 		cfg.upstream.Hostname(), upstreamPort(cfg.upstream), cfg.upstreamAddr, cfg.upstreamAddrs, cfg.hostsPaths)
 	transport.connectAddrs = connectAddrs
 	transport.addrSource = addrSource
-	handler := newProxyHandler(cfg, transport, log.Printf)
+	tr.traceProcessState(map[string]any{
+		"version":       version,
+		"config":        cfg.configPath,
+		"listen":        cfg.listen,
+		"upstream":      cfg.upstream.Redacted(),
+		"upstream_path": cfg.upstreamPath,
+		"ech_from_dns":  cfg.fetchFromDNS,
+		"ech_dns_name":  cfg.echDNSName,
+		"doh":           cfg.dohURL,
+		"ech_refresh":   durationString(cfg.echRefresh),
+		"ech_configs":   len(cfg.echConfigList),
+		"inbound_tls":   cfg.tlsCert != "",
+		"sni_allow":     cfg.sniAllow,
+		"addr_source":   addrSource,
+		"addrs":         connectAddrs,
+		"trace_file":    tr.Path(),
+		"trace_headers": cfg.trace.includeHeaders,
+	})
+	handler := newProxyHandlerTraced(cfg, transport, log.Printf, tr)
 
 	srv := &http.Server{
 		Addr:              cfg.listen,
@@ -626,7 +709,7 @@ func run(cfg *config) error {
 	// listener keeps running so existing connections are not dropped; only new
 	// upstream connections pick up the change. Settings that would require
 	// rebinding the listener are reported as needing a restart.
-	state := &runtimeState{transport: transport, handler: handler, cfg: cfg, inbound: inbound}
+	state = &runtimeState{transport: transport, handler: handler, cfg: cfg, inbound: inbound, trace: tr}
 	reloadCh := watchReload()
 
 	errCh := make(chan error, 1)
@@ -641,28 +724,40 @@ func run(cfg *config) error {
 	for {
 		select {
 		case err := <-errCh:
+			state.tracer().Instant(traceCatLifecycle, "server_stopped", map[string]any{"err": errString(err)})
 			if errors.Is(err, http.ErrServerClosed) {
 				return nil
 			}
 			return err
 		case <-ctx.Done():
 			log.Printf("shutting down")
+			state.tracer().Instant(traceCatLifecycle, "shutdown_begin", map[string]any{
+				"timeout": durationString(state.cfg.shutdownTimeout),
+			})
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), state.cfg.shutdownTimeout)
 			if err := srv.Shutdown(shutdownCtx); err != nil {
+				// Forcing the sockets closed drops whatever was still in flight,
+				// so record that the graceful path ran out of time.
+				state.tracer().Instant(traceCatLifecycle, "shutdown_forced", map[string]any{"err": err.Error()})
 				srv.Close()
 			}
 			cancel()
 			state.transport.stopHealthChecks()
 			state.transport.CloseIdleConnections()
+			state.tracer().Instant(traceCatLifecycle, "shutdown_done", nil)
 			return nil
 		case <-reloadCh:
+			state.tracer().Instant(traceCatReload, "reload_requested", nil)
 			switch err := state.reload(srv); {
 			case err == nil:
+				state.tracer().Instant(traceCatReload, "reload_applied", nil)
 			case errors.Is(err, errNeedsRestart):
 				// The hot settings were applied; only listener-bound ones were
 				// refused, and reload already logged which and why.
+				state.tracer().Instant(traceCatReload, "reload_needs_restart", nil)
 				log.Printf("reload: done, but the settings above need a restart to take effect")
 			default:
+				state.tracer().Instant(traceCatReload, "reload_failed", map[string]any{"err": err.Error()})
 				log.Printf("reload failed, keeping previous configuration: %v", err)
 			}
 		}
@@ -682,17 +777,30 @@ func refreshECHConfigs(ctx context.Context, cfg *config, transport *echTransport
 			return
 		case <-ticker.C:
 		}
+		start := time.Now()
+		fetchID := transport.trace.Begin(traceCatECH, "ech_fetch", map[string]any{
+			"name": cfg.echDNSName, "doh": cfg.dohURL,
+		})
 		source, err := fetchECHSourceWithOptions(cfg.dohURL, cfg.echDNSName, cfg.dohOptions())
 		if err != nil {
+			transport.trace.EndErr(traceCatECH, "ech_fetch", fetchID, map[string]any{"name": cfg.echDNSName}, err, start)
 			log.Printf("ECH refresh failed, keeping current config: %v", err)
 			continue
 		}
 		list, err := buildECHConfigList(source, cfg.overrides)
 		if err != nil {
+			transport.trace.EndErr(traceCatECH, "ech_fetch", fetchID, map[string]any{"name": cfg.echDNSName}, err, start)
 			log.Printf("ECH refresh produced an unusable config, keeping current one: %v", err)
 			continue
 		}
+		transport.trace.End(traceCatECH, "ech_fetch", fetchID, map[string]any{
+			"name": cfg.echDNSName, "ok": true, "configs": len(source),
+			"bytes": len(list), "elapsed": durationString(time.Since(start)),
+		})
 		if transport.SetECHConfig(list) {
+			transport.trace.Instant(traceCatECH, "ech_installed", map[string]any{
+				"name": cfg.echDNSName, "configs": len(source), "reason": "refresh",
+			})
 			log.Printf("installed refreshed ECHConfigList for %s", cfg.echDNSName)
 		}
 	}
@@ -741,4 +849,13 @@ func decodeBase64(s string) ([]byte, error) {
 		}
 	}
 	return nil, errors.New("not valid base64")
+}
+
+// errString renders an error for a trace field without turning a nil error into
+// "<nil>".
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
