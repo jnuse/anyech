@@ -165,6 +165,8 @@ func settingsForReload() []setting {
 			get: func(c *config) any { return c.dohCache.file }},
 		{name: "doh-cache-optimistic-ttl", kind: settingHot,
 			get: func(c *config) any { return c.dohCache.optimisticTTL }},
+		{name: "doh-cache-empty-ttl", kind: settingHot,
+			get: func(c *config) any { return c.dohCache.emptyTTL }},
 		{name: "doh-cache-max-entries", kind: settingHot,
 			get: func(c *config) any { return c.dohCache.maxEntries }},
 	}

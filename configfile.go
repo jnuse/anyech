@@ -89,6 +89,7 @@ type fileConfig struct {
 	DohCache              *bool
 	DohCacheFile          *string
 	DohCacheOptimisticTTL *time.Duration
+	DohCacheEmptyTTL      *time.Duration
 	DohCacheMaxEntries    *int
 
 	AccessLog *bool
@@ -293,6 +294,8 @@ func (fc *fileConfig) set(key, val string) error {
 		str(&fc.DohCacheFile)
 	case "doh-cache-optimistic-ttl":
 		return duration(&fc.DohCacheOptimisticTTL)
+	case "doh-cache-empty-ttl":
+		return duration(&fc.DohCacheEmptyTTL)
 	case "doh-cache-max-entries":
 		return integer(&fc.DohCacheMaxEntries)
 	case "access-log":

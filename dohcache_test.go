@@ -156,9 +156,9 @@ func TestParseDNSResponseTTL(t *testing.T) {
 		answerA(1, 300),
 		answerA(2, 120),
 	}, nil)
-	ttl, ok := parseDNSResponseTTL(resp)
-	if !ok || ttl != 120 {
-		t.Fatalf("ttl = %d, %v; want 120", ttl, ok)
+	ttl, empty, ok := parseDNSResponseTTL(resp)
+	if !ok || empty || ttl != 120 {
+		t.Fatalf("ttl = %d, empty=%v, ok=%v; want 120", ttl, empty, ok)
 	}
 
 	// An OPT record in additional section must not contribute its flags as TTL.
@@ -166,30 +166,38 @@ func TestParseDNSResponseTTL(t *testing.T) {
 	// Append an OPT record (root name, type 41, class 4096, ttl=0x8000, rdlen 0).
 	withOPT = append(withOPT, 0, 0, 41, 0x10, 0x00, 0, 0, 0x80, 0, 0, 0)
 	binary.BigEndian.PutUint16(withOPT[10:12], 1)
-	ttl, ok = parseDNSResponseTTL(withOPT)
-	if !ok || ttl != 300 {
-		t.Fatalf("OPT record changed ttl: %d, %v", ttl, ok)
+	ttl, empty, ok = parseDNSResponseTTL(withOPT)
+	if !ok || empty || ttl != 300 {
+		t.Fatalf("OPT record changed ttl: %d, empty=%v, ok=%v", ttl, empty, ok)
 	}
 
 	// Negative answer: SOA MINIMUM caps the TTL.
 	neg := dnsRespMsg(1, "nx.example", 1, 3, false, nil, []testRR{{typ: 6, ttl: 900, data: soaData(60)}})
-	ttl, ok = parseDNSResponseTTL(neg)
-	if !ok || ttl != 60 {
-		t.Fatalf("negative ttl = %d, %v; want 60", ttl, ok)
+	ttl, empty, ok = parseDNSResponseTTL(neg)
+	if !ok || empty || ttl != 60 {
+		t.Fatalf("negative ttl = %d, empty=%v, ok=%v; want 60", ttl, empty, ok)
 	}
 
 	// Truncated responses and server failures are not cacheable.
 	tc := dnsRespMsg(1, "example.com", 1, 0, true, []testRR{answerA(1, 300)}, nil)
-	if _, ok := parseDNSResponseTTL(tc); ok {
+	if _, _, ok := parseDNSResponseTTL(tc); ok {
 		t.Fatal("truncated response was considered cacheable")
 	}
 	servfail := dnsRespMsg(1, "example.com", 1, 2, false, nil, nil)
-	if _, ok := parseDNSResponseTTL(servfail); ok {
+	if _, _, ok := parseDNSResponseTTL(servfail); ok {
 		t.Fatal("SERVFAIL was considered cacheable")
 	}
-	empty := dnsRespMsg(1, "example.com", 1, 0, false, nil, nil)
-	if _, ok := parseDNSResponseTTL(empty); ok {
-		t.Fatal("response without records was considered cacheable")
+	// A valid empty NOERROR/NXDOMAIN has no records and therefore no TTL; it
+	// must be reported as an empty answer so the caller can apply its own
+	// conservative lifetime.
+	emptyMsg := dnsRespMsg(1, "example.com", 1, 0, false, nil, nil)
+	ttl, isEmpty, ok := parseDNSResponseTTL(emptyMsg)
+	if !ok || !isEmpty || ttl != 0 {
+		t.Fatalf("empty response = ttl %d, empty=%v, ok=%v; want empty", ttl, isEmpty, ok)
+	}
+	nx := dnsRespMsg(1, "example.com", 1, 3, false, nil, nil)
+	if ttl, isEmpty, ok := parseDNSResponseTTL(nx); !ok || !isEmpty || ttl != 0 {
+		t.Fatalf("empty NXDOMAIN = ttl %d, empty=%v, ok=%v; want empty", ttl, isEmpty, ok)
 	}
 }
 
@@ -241,6 +249,7 @@ func newTestCache(t *testing.T, opts ...func(*dohCacheConfig)) *dohCache {
 		enabled:       true,
 		file:          t.TempDir() + "/cache.db",
 		optimisticTTL: 72 * time.Hour,
+		emptyTTL:      30 * time.Second,
 		maxEntries:    100,
 	}
 	for _, o := range opts {
@@ -508,15 +517,19 @@ func TestDohCacheConfigParses(t *testing.T) {
 	if def.dohCache.maxEntries != 50000 {
 		t.Fatalf("max entries default = %d, want 50000", def.dohCache.maxEntries)
 	}
+	if def.dohCache.emptyTTL != 30*time.Second {
+		t.Fatalf("empty TTL default = %v, want 30s", def.dohCache.emptyTTL)
+	}
 
 	off := parseFileConfig(t, writeConfig(t, dir,
-		"upstream = https://a.example\nech-from-dns = true\ndoh-cache = false\ndoh-cache-optimistic-ttl = 6h\ndoh-cache-max-entries = 12\ndoh-cache-file = cache.db\n"))
-	if off.dohCache.enabled || off.dohCache.optimisticTTL != 6*time.Hour || off.dohCache.maxEntries != 12 || off.dohCache.file != "cache.db" {
+		"upstream = https://a.example\nech-from-dns = true\ndoh-cache = false\ndoh-cache-optimistic-ttl = 6h\ndoh-cache-empty-ttl = 5s\ndoh-cache-max-entries = 12\ndoh-cache-file = cache.db\n"))
+	if off.dohCache.enabled || off.dohCache.optimisticTTL != 6*time.Hour || off.dohCache.emptyTTL != 5*time.Second || off.dohCache.maxEntries != 12 || off.dohCache.file != "cache.db" {
 		t.Fatalf("doh cache parsed = %+v", off.dohCache)
 	}
 
 	for name, extra := range map[string]string{
 		"negative optimistic TTL": "doh-cache-optimistic-ttl = -1s",
+		"negative empty TTL":      "doh-cache-empty-ttl = -1s",
 		"zero max entries":        "doh-cache-max-entries = 0",
 	} {
 		path := writeConfig(t, dir, "upstream = https://a.example\nech-from-dns = true\n"+extra+"\n")
@@ -567,12 +580,12 @@ func TestDohCacheSettingsAreHotOnReload(t *testing.T) {
 	oldCfg := parseFileConfig(t, writeConfig(t, dir,
 		"upstream = https://a.example\nech-from-dns = true\n"))
 	newCfg := parseFileConfig(t, writeConfig(t, dir,
-		"upstream = https://a.example\nech-from-dns = true\ndoh-cache-optimistic-ttl = 6h\ndoh-cache-max-entries = 10\n"))
+		"upstream = https://a.example\nech-from-dns = true\ndoh-cache-optimistic-ttl = 6h\ndoh-cache-empty-ttl = 5s\ndoh-cache-max-entries = 10\n"))
 	diff := diffConfigs(oldCfg, newCfg)
 	if len(diff.restart) != 0 {
 		t.Fatalf("restart = %v, want none", diff.restart)
 	}
-	if !diff.hasApplied("doh-cache-optimistic-ttl") || !diff.hasApplied("doh-cache-max-entries") {
+	if !diff.hasApplied("doh-cache-optimistic-ttl") || !diff.hasApplied("doh-cache-empty-ttl") || !diff.hasApplied("doh-cache-max-entries") {
 		t.Fatalf("applied = %v, want the DoH cache settings", diff.applied)
 	}
 }
@@ -582,19 +595,19 @@ func TestRuntimeStateAppliesDohCacheConfig(t *testing.T) {
 	rs := &runtimeState{}
 
 	c1, err := rs.applyDohCacheConfig(&dohCacheConfig{
-		enabled: true, file: dir + "/a.db", optimisticTTL: time.Hour, maxEntries: 10,
+		enabled: true, file: dir + "/a.db", optimisticTTL: time.Hour, emptyTTL: 30 * time.Second, maxEntries: 10,
 	})
 	if err != nil || c1 == nil {
 		t.Fatalf("enable: cache=%v err=%v", c1, err)
 	}
 	// Same file: reopened in place, tuning updated.
 	c2, err := rs.applyDohCacheConfig(&dohCacheConfig{
-		enabled: true, file: dir + "/a.db", optimisticTTL: 2 * time.Hour, maxEntries: 20,
+		enabled: true, file: dir + "/a.db", optimisticTTL: 2 * time.Hour, emptyTTL: 10 * time.Second, maxEntries: 20,
 	})
 	if err != nil || c2 != c1 {
 		t.Fatalf("reconfigure: cache=%v err=%v, want same cache", c2, err)
 	}
-	if c2.cfg.optimisticTTL != 2*time.Hour || c2.cfg.maxEntries != 20 {
+	if c2.cfg.optimisticTTL != 2*time.Hour || c2.cfg.emptyTTL != 10*time.Second || c2.cfg.maxEntries != 20 {
 		t.Fatalf("tuning not updated: %+v", c2.cfg)
 	}
 	// Different file: old database closed, new one opened.
@@ -627,5 +640,87 @@ func TestDohCacheWritableCheck(t *testing.T) {
 	}
 	if _, err := os.Stat(dir + "/sub"); err != nil {
 		t.Fatalf("cache directory not created: %v", err)
+	}
+}
+
+// TestDohCacheCachesEmptyAnswer checks that a valid empty response (no records
+// and no SOA, e.g. an HTTPS/SVCB query for a name that has none) is cached with
+// the conservative empty lifetime instead of hitting upstream on every query.
+func TestDohCacheCachesEmptyAnswer(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	cache := newTestCache(t, func(c *dohCacheConfig) {
+		c.emptyTTL = 30 * time.Second
+		c.optimisticTTL = time.Hour
+	})
+	cache.clock = func() time.Time { return now }
+
+	var version atomic.Int32
+	fake := &fakeDoHTransport{body: func() []byte {
+		if version.Add(1) == 1 {
+			// Empty NOERROR: no answers, no authority records.
+			return dnsRespMsg(1, "example.com", 65, 0, false, nil, nil)
+		}
+		// Refresh discovers the record.
+		return dnsRespMsg(1, "example.com", 65, 0, false, []testRR{{typ: 65, ttl: 300, data: []byte{0, 1, 0, 0}}}, nil)
+	}}
+	rt := newDohCachingTransport(fake, cache, nil, t.Logf)
+
+	resp := sendDoHRequest(t, rt, 1, "example.com", 65)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if fake.calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", fake.calls.Load())
+	}
+	// Empty answer is stored with the configured 30s fresh lifetime.
+	entry, err := cache.lookup(mustQueryKey(t, "example.com", 65), now.Add(20*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry == nil {
+		t.Fatal("empty answer was not cached")
+	}
+
+	// Inside the 30s window: fresh hit, no upstream request.
+	sendDoHRequest(t, rt, 2, "example.com", 65).Body.Close()
+	if fake.calls.Load() != 1 {
+		t.Fatalf("fresh empty answer went upstream: calls = %d", fake.calls.Load())
+	}
+
+	// Past 30s: stale answer is returned immediately and refreshed in background.
+	now = time.Unix(1700000000+31, 0)
+	resp3 := sendDoHRequest(t, rt, 3, "example.com", 65)
+	b3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if !bytes.Equal(b3[2:], body[2:]) {
+		t.Fatal("stale empty answer changed")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e, _ := cache.lookup(mustQueryKey(t, "example.com", 65), now)
+		if e != nil && !bytes.Equal(e.response[2:], body[2:]) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("empty answer refresh did not update cache (calls=%d)", fake.calls.Load())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if fake.calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", fake.calls.Load())
+	}
+
+	// With empty-answer caching disabled (emptyTTL = 0) nothing is stored.
+	cacheOff := newTestCache(t, func(c *dohCacheConfig) { c.emptyTTL = 0 })
+	fakeOff := &fakeDoHTransport{body: func() []byte {
+		return dnsRespMsg(1, "example.com", 65, 0, false, nil, nil)
+	}}
+	rtOff := newDohCachingTransport(fakeOff, cacheOff, nil, t.Logf)
+	sendDoHRequest(t, rtOff, 1, "example.com", 65).Body.Close()
+	if e, _ := cacheOff.lookup(mustQueryKey(t, "example.com", 65), cacheOff.now()); e != nil {
+		t.Fatal("empty answer cached while doh-cache-empty-ttl is 0")
+	}
+	sendDoHRequest(t, rtOff, 2, "example.com", 65).Body.Close()
+	if fakeOff.calls.Load() != 2 {
+		t.Fatalf("disabled empty cache: calls = %d, want 2", fakeOff.calls.Load())
 	}
 }

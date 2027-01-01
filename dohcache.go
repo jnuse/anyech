@@ -38,6 +38,7 @@ import (
 const (
 	defaultDohCacheEnabled       = true
 	defaultDohCacheOptimisticTTL = 72 * time.Hour
+	defaultDohCacheEmptyTTL      = 30 * time.Second
 	defaultDohCacheMaxEntries    = 50000
 	dohCacheFileName             = "anyech-doh-cache.db"
 	maxDoHMessageSize            = 65535
@@ -55,7 +56,11 @@ type dohCacheConfig struct {
 	enabled       bool
 	file          string // "" means anyech-doh-cache.db next to the executable
 	optimisticTTL time.Duration
-	maxEntries    int
+	// emptyTTL is the fresh lifetime given to an empty (no records, no SOA)
+	// DNS answer. The response carries no TTL to use, so a short conservative
+	// value is applied; 0 disables caching empty answers.
+	emptyTTL   time.Duration
+	maxEntries int
 }
 
 // dohCacheEntry is one cached DoH response.
@@ -145,6 +150,9 @@ func openDohCache(cfg dohCacheConfig, logger func(string, ...any)) (*dohCache, e
 	if cfg.optimisticTTL < 0 {
 		cfg.optimisticTTL = 0
 	}
+	if cfg.emptyTTL < 0 {
+		cfg.emptyTTL = 0
+	}
 	file, err := resolveDohCacheFile(cfg.file)
 	if err != nil {
 		return nil, err
@@ -224,6 +232,7 @@ func (c *dohCache) updateConfig(cfg dohCacheConfig) {
 	c.mu.Lock()
 	file, _ := resolveDohCacheFile(cfg.file)
 	c.cfg.optimisticTTL = cfg.optimisticTTL
+	c.cfg.emptyTTL = cfg.emptyTTL
 	c.cfg.maxEntries = cfg.maxEntries
 	c.cfg.file = file
 	c.mu.Unlock()
@@ -338,6 +347,25 @@ func (c *dohCache) store(key string, response []byte, hdr http.Header, now time.
 		c.prune()
 	}
 	return nil
+}
+
+// lifetimeFor turns a parsed response TTL into the fresh lifetime to store.
+// It reports false when the answer must not be cached: an explicit TTL of 0, or
+// an empty answer while empty caching is disabled.
+func (c *dohCache) lifetimeFor(ttl uint32, empty bool) (time.Duration, bool) {
+	if empty {
+		c.mu.RLock()
+		emptyTTL := c.cfg.emptyTTL
+		c.mu.RUnlock()
+		if emptyTTL <= 0 {
+			return 0, false
+		}
+		return emptyTTL, true
+	}
+	if ttl == 0 {
+		return 0, false
+	}
+	return time.Duration(ttl) * time.Second, true
 }
 
 // prune drops entries past the optimistic window and enforces maxEntries.
@@ -534,21 +562,23 @@ func skipDNSName(msg []byte, off int) (int, bool) {
 // smallest TTL of any real resource record (OPT is skipped; its TTL field is
 // flags, not a TTL), additionally capped by SOA MINIMUM for negative answers.
 // Truncated or error responses are not cacheable. A TTL of 0 means "do not
-// cache" and is returned as-is.
-func parseDNSResponseTTL(resp []byte) (uint32, bool) {
+// cache" and is returned as-is. When the response is a valid NOERROR/NXDOMAIN
+// with no resource records at all (empty=true), no TTL is present and the caller
+// applies its own conservative lifetime.
+func parseDNSResponseTTL(resp []byte) (ttl uint32, empty bool, ok bool) {
 	if len(resp) < 12 {
-		return 0, false
+		return 0, false, false
 	}
 	flags := binary.BigEndian.Uint16(resp[2:4])
 	if flags&0x8000 == 0 { // QR must be set
-		return 0, false
+		return 0, false, false
 	}
 	if flags&0x0200 != 0 { // TC: truncated, the answer is incomplete
-		return 0, false
+		return 0, false, false
 	}
 	rcode := flags & 0x000f
 	if rcode != 0 && rcode != 3 { // only NOERROR and NXDOMAIN
-		return 0, false
+		return 0, false, false
 	}
 	qd := int(binary.BigEndian.Uint16(resp[4:6]))
 	an := int(binary.BigEndian.Uint16(resp[6:8]))
@@ -559,7 +589,7 @@ func parseDNSResponseTTL(resp []byte) (uint32, bool) {
 	for i := 0; i < qd; i++ {
 		next, ok := skipDNSName(resp, off)
 		if !ok || next+4 > len(resp) {
-			return 0, false
+			return 0, false, false
 		}
 		off = next + 4
 	}
@@ -575,14 +605,14 @@ func parseDNSResponseTTL(resp []byte) (uint32, bool) {
 	for i := 0; i < an+ns+ar; i++ {
 		next, ok := skipDNSName(resp, off)
 		if !ok || next+10 > len(resp) {
-			return 0, false
+			return 0, false, false
 		}
 		rtype := binary.BigEndian.Uint16(resp[next : next+2])
 		ttl := binary.BigEndian.Uint32(resp[next+4 : next+8])
 		rdlen := int(binary.BigEndian.Uint16(resp[next+8 : next+10]))
 		rdata := next + 10
 		if rdata+rdlen > len(resp) {
-			return 0, false
+			return 0, false, false
 		}
 		if rtype != 41 { // OPT pseudo-RR: TTL field is extended RCODE/flags
 			consider(ttl)
@@ -594,9 +624,12 @@ func parseDNSResponseTTL(resp []byte) (uint32, bool) {
 		off = rdata + rdlen
 	}
 	if !found {
-		return 0, false
+		// A syntactically valid NOERROR/NXDOMAIN with no records (e.g. an
+		// HTTPS/SVCB query for a name that has none) is a cacheable "empty
+		// answer": there is simply no TTL to read from it.
+		return 0, true, true
 	}
-	return minTTL, true
+	return minTTL, false, true
 }
 
 // --- HTTP transport wrapper ---
@@ -708,15 +741,22 @@ func (t *dohCachingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 
-	if ttl, ok := parseDNSResponseTTL(body); ok && ttl > 0 {
-		if err := t.cache.store(q.key, body, cloneHeader(resp.Header), t.cache.now(), time.Duration(ttl)*time.Second); err != nil {
-			t.logf("doh-cache: store %s: %v", q.name, err)
-		} else {
-			t.cache.traceEvent("doh_cache_store", q, map[string]any{
-				"name":  q.name,
-				"qtype": q.qtype,
-				"ttl":   durationString(time.Duration(ttl) * time.Second),
-			})
+	if ttl, empty, ok := parseDNSResponseTTL(body); ok {
+		lifetime, use := t.cache.lifetimeFor(ttl, empty)
+		if use {
+			if err := t.cache.store(q.key, body, cloneHeader(resp.Header), t.cache.now(), lifetime); err != nil {
+				t.logf("doh-cache: store %s: %v", q.name, err)
+			} else {
+				args := map[string]any{
+					"name":  q.name,
+					"qtype": q.qtype,
+					"ttl":   durationString(lifetime),
+				}
+				if empty {
+					args["empty"] = true
+				}
+				t.cache.traceEvent("doh_cache_store", q, args)
+			}
 		}
 	}
 	return resp, nil
@@ -754,17 +794,25 @@ func (t *dohCachingTransport) startRefresh(req *http.Request, data []byte, q dns
 		if err != nil || len(body) > maxDoHMessageSize {
 			return
 		}
-		ttl, ok := parseDNSResponseTTL(body)
-		if !ok || ttl == 0 {
+		ttl, empty, ok := parseDNSResponseTTL(body)
+		if !ok {
 			return
 		}
-		if err := t.cache.store(q.key, body, cloneHeader(resp.Header), t.cache.now(), time.Duration(ttl)*time.Second); err != nil {
+		lifetime, use := t.cache.lifetimeFor(ttl, empty)
+		if !use {
+			return
+		}
+		if err := t.cache.store(q.key, body, cloneHeader(resp.Header), t.cache.now(), lifetime); err != nil {
 			t.logf("doh-cache: refresh store %s: %v", q.name, err)
 			return
 		}
-		t.cache.traceEvent("doh_cache_refresh", q, map[string]any{
-			"name": q.name, "qtype": q.qtype, "ttl": durationString(time.Duration(ttl) * time.Second),
-		})
+		args := map[string]any{
+			"name": q.name, "qtype": q.qtype, "ttl": durationString(lifetime),
+		}
+		if empty {
+			args["empty"] = true
+		}
+		t.cache.traceEvent("doh_cache_refresh", q, args)
 	}()
 }
 

@@ -348,6 +348,12 @@ trace-log = false
 # [热重载]
 # doh-cache-optimistic-ttl = 72h
 
+# 空应答（NOERROR/NXDOMAIN 但没有任何记录，例如域名没有 HTTPS/SVCB 记录时
+# 的 65 类查询）没有 TTL 可取，用这个保守的新鲜时间缓存；过期后同样走乐观
+# stale + 后台刷新。0 表示不缓存空应答。
+# [热重载]
+# doh-cache-empty-ttl = 30s
+
 # 最多保留多少条缓存；超过后淘汰最早写入的。
 # [热重载]
 # doh-cache-max-entries = 50000

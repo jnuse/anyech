@@ -396,6 +396,7 @@ func configFromFile(fc *fileConfig, path string) (*config, error) {
 		enabled:       boolean(fc.DohCache, defaultDohCacheEnabled),
 		file:          str(fc.DohCacheFile, ""),
 		optimisticTTL: dur(fc.DohCacheOptimisticTTL, defaultDohCacheOptimisticTTL),
+		emptyTTL:      dur(fc.DohCacheEmptyTTL, defaultDohCacheEmptyTTL),
 		maxEntries:    num(fc.DohCacheMaxEntries, defaultDohCacheMaxEntries),
 	}
 
@@ -568,6 +569,9 @@ func validateNumericSettings(c *config) error {
 	if c.dohCache != nil {
 		if c.dohCache.optimisticTTL < 0 {
 			return errors.New("doh-cache-optimistic-ttl must not be negative")
+		}
+		if c.dohCache.emptyTTL < 0 {
+			return errors.New("doh-cache-empty-ttl must not be negative")
 		}
 		if c.dohCache.maxEntries <= 0 {
 			return errors.New("doh-cache-max-entries must be positive")

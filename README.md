@@ -213,6 +213,7 @@ annotated Chinese reference.
 | `doh-cache` | Cache DoH answers in a local SQLite database and serve stale answers optimistically (default `true`). Only `POST` requests with `Content-Type: application/dns-message` are affected. |
 | `doh-cache-file` | SQLite file path; empty means `anyech-doh-cache.db` next to the executable. |
 | `doh-cache-optimistic-ttl` | How long an expired answer may still be served while it is refreshed in the background (default `72h`). |
+| `doh-cache-empty-ttl` | Fresh lifetime given to an empty NOERROR/NXDOMAIN answer with no records to take a TTL from, e.g. an HTTPS/SVCB query for a name without one (default `30s`; `0` disables caching empty answers). |
 | `doh-cache-max-entries` | Upper bound on cached entries; the oldest are evicted beyond it (default `50000`). |
 | `access-log` | Log one access line per request with status, duration, upstream address, and client cancellation. |
 | `ech-config-list` | Base64 `ECHConfigList` to use as the source config (e.g. the `ech` value from a DNS `HTTPS`/`SVCB` record). |
@@ -329,7 +330,7 @@ values:
 | `health-check-enabled`, `health-check-interval`, `health-check-timeout` | Background health probes restart with the new settings. |
 | `upstream-h2-ping-interval`, `upstream-h2-ping-timeout`, `upstream-h2-write-byte-timeout`, `upstream-conn-max-lifetime` | New connections and the recycling loop use the new values. |
 | `trace-log`, `trace-log-dir`, `trace-log-max-size`, `trace-log-max-files`, `trace-log-flush-interval`, `trace-log-headers`, `trace-log-categories` | Tracing starts, stops or is reconfigured; the current file is kept unless the directory changes. |
-| `doh-cache`, `doh-cache-file`, `doh-cache-optimistic-ttl`, `doh-cache-max-entries` | The cache opens, closes or is tuned in place; cached entries are kept across a path change only if the same file is reopened (they live in that file). |
+| `doh-cache`, `doh-cache-file`, `doh-cache-optimistic-ttl`, `doh-cache-empty-ttl`, `doh-cache-max-entries` | The cache opens, closes or is tuned in place; cached entries are kept across a path change only if the same file is reopened (they live in that file). |
 
 **Requires a restart** — listener/HTTP-server construction settings:
 
@@ -570,9 +571,12 @@ still returned immediately while anyech refreshes it from upstream in the
 background. It keeps being served for up to `doh-cache-optimistic-ttl`
 (default `72h`, i.e. 3 days) after expiry, so a transient upstream failure or a
 stalled HTTP/2 connection does not turn into a browser-visible
-`ERR_NAME_NOT_RESOLVED` for a name that was resolved recently. Responses with
-TTL 0, truncated responses, and server failures are never stored; ordinary
-POSTs and GETs are never cached. Cache hits, stale hits, misses, stores and
+`ERR_NAME_NOT_RESOLVED` for a name that was resolved recently. A valid empty
+NOERROR/NXDOMAIN answer with no records to take a TTL from is cached with the
+short `doh-cache-empty-ttl` lifetime (default `30s`) and then refreshed in the
+background like any stale answer. Responses with an explicit TTL 0, truncated
+responses, and server failures are never stored; ordinary POSTs and GETs are
+never cached. Cache hits, stale hits, misses, stores and
 refresh attempts appear in the trace as `doh_cache_*` events.
 
 ### Two-hop deployment with inbound TLS termination
