@@ -926,10 +926,17 @@ func (t *echTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	start := int(t.nextShard.Add(1)) % len(pool)
-	resp, err := pool[start].RoundTrip(first)
+	shard := pool[start]
+	resp, err := shard.RoundTrip(first)
 	if err == nil || !isRetryableError(err) {
 		return resp, err
 	}
+
+	// The connection just failed with a connection-level error. Retire the shard
+	// that carried it: the standard library does not notice a dead HTTP/2
+	// connection until a request on it fails, so keeping the shard would hand
+	// the same broken connection to the next request (and to the retry below).
+	fresh := t.retireShard(start, shard)
 
 	retryReq, ok := replayCopy(first)
 	if !ok {
@@ -943,10 +950,12 @@ func (t *echTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	})
 	t.logf("upstream %s %s failed on a bad connection (%v); retrying once", req.Method, req.URL.Path, err)
 
-	// Move to a different shard so the retry cannot land on the same stalled
-	// connection that just failed.
-	next := (start + 1) % len(pool)
-	resp2, err2 := pool[next].RoundTrip(retryReq)
+	// Retry on the fresh transport: it has no pooled connections, so the request
+	// is guaranteed a new dial instead of another stale connection.
+	if fresh == nil {
+		return resp, err
+	}
+	resp2, err2 := fresh.RoundTrip(retryReq)
 	if err2 != nil {
 		t.trace.Instant(traceCatUpstream, "request_retry_failed", map[string]any{
 			"method": req.Method, "path": req.URL.RequestURI(), "err": err2.Error(),
@@ -957,6 +966,31 @@ func (t *echTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		"method": req.Method, "path": req.URL.RequestURI(),
 	})
 	return resp2, nil
+}
+
+// retireShard replaces the transport at index with a freshly built one, so its
+// dead connections cannot serve another request, and returns the replacement.
+// It does nothing if the pool changed underneath (concurrent reload, recycle or
+// another request retiring the same shard); in that case the current transport
+// at that index is returned if it is not the failed one.
+func (t *echTransport) retireShard(index int, failed *http.Transport) *http.Transport {
+	t.mu.Lock()
+	if index < 0 || index >= len(t.rts) {
+		t.mu.Unlock()
+		return nil
+	}
+	if t.rts[index] != failed {
+		cur := t.rts[index]
+		t.mu.Unlock()
+		return cur
+	}
+	fresh := t.newTransportLocked(t.list)
+	t.rts[index] = fresh
+	t.mu.Unlock()
+
+	failed.CloseIdleConnections()
+	t.trace.Instant(traceCatUpstream, "shard_retired", map[string]any{"shard": index})
+	return fresh
 }
 
 // replayCopy builds a second request from the first one, with a fresh body if

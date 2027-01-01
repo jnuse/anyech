@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -265,5 +266,132 @@ func TestNonDoHPostIsNotRetried(t *testing.T) {
 	rt.mu.Unlock()
 	if _, err := rt.RoundTrip(req); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+// TestRetryUsesFreshConnection checks that a replayable request whose first
+// attempt fails on a connection-level error is retried on a freshly built
+// transport, not on the pooled (possibly equally dead) connection that caused
+// the failure.
+func TestRetryUsesFreshConnection(t *testing.T) {
+	priv := genX25519(t)
+	const publicName = "public.example"
+	const innerName = "secret.example"
+	serverCert, roots := selfSignedCertNames(t, innerName, publicName)
+	serverECHConfig := marshalECHConfig(echConfig{
+		ConfigID:     42,
+		KEMID:        hpkeKEM_X25519_HKDF_SHA256,
+		PublicKey:    priv.PublicKey().Bytes(),
+		CipherSuites: defaultCipherSuites(),
+		PublicName:   []byte(publicName),
+	})
+
+	var conns atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write([]byte("dns-answer"))
+	})
+	srv := httptest.NewUnstartedServer(handler)
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{serverCert},
+		EncryptedClientHelloKeys: []tls.EncryptedClientHelloKey{{
+			Config:     serverECHConfig,
+			PrivateKey: priv.Bytes(),
+		}},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	u, _ := url.Parse("https://" + innerName + "/")
+	rt := newECHTransport(u, marshalECHConfigList([]echConfig{{
+		ConfigID:     42,
+		KEMID:        hpkeKEM_X25519_HKDF_SHA256,
+		PublicKey:    priv.PublicKey().Bytes(),
+		CipherSuites: defaultCipherSuites(),
+		PublicName:   []byte(publicName),
+	}}), func(string, ...any) {})
+	rt.connectAddrs = []string{srv.Listener.Addr().String()}
+	rt.SetTLSBase(&tls.Config{ServerName: innerName, RootCAs: roots})
+
+	bad := newErrorTransport("http2: client connection lost")
+	rt.mu.Lock()
+	rt.rts = []*http.Transport{bad, rt.newTransportLocked(rt.list), rt.newTransportLocked(rt.list)}
+	rt.mu.Unlock()
+
+	q := dnsQueryBody("example.com")
+	req, _ := http.NewRequest(http.MethodPost, "https://"+innerName+"/", bytes.NewReader(q))
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.ContentLength = int64(len(q))
+
+	// Land the first attempt on shard 0 (the failing one).
+	rt.nextShard.Store(2)
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	rt.mu.Lock()
+	now := rt.rts[0]
+	rt.mu.Unlock()
+	if now == bad {
+		t.Fatal("the failed shard was not retired")
+	}
+	if conns.Load() != 1 {
+		t.Fatalf("upstream saw %d new connections, want exactly 1 (the fresh retry connection)", conns.Load())
+	}
+}
+
+// TestRetiringOneShardLeavesOthersAlone checks that retiring a failed shard does
+// not rebuild the whole pool, so healthy shards keep their connections.
+func TestRetiringOneShardLeavesOthersAlone(t *testing.T) {
+	u := mustURL(t, "https://upstream.example/")
+	rt := newECHTransport(u, nil, func(string, ...any) {})
+	rt.mu.Lock()
+	before1, before2 := rt.rts[1], rt.rts[2]
+	bad := rt.rts[0]
+	rt.mu.Unlock()
+
+	fresh := rt.retireShard(0, bad)
+	if fresh == nil || fresh == bad {
+		t.Fatal("retireShard did not return a new transport")
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.rts[0] != fresh {
+		t.Fatal("shard 0 was not replaced with the fresh transport")
+	}
+	if rt.rts[1] != before1 || rt.rts[2] != before2 {
+		t.Fatal("healthy shards were altered")
+	}
+}
+
+// TestNonRetryableErrorDoesNotRetireShard checks that a plain upstream error
+// (not a connection-level fault) leaves the shard pool untouched.
+func TestNonRetryableErrorDoesNotRetireShard(t *testing.T) {
+	u := mustURL(t, "https://upstream.example/")
+	rt := newECHTransport(u, nil, func(string, ...any) {})
+	rt.mu.Lock()
+	rt.rts = []*http.Transport{newErrorTransport("some upstream error")}
+	before := rt.rts[0]
+	rt.mu.Unlock()
+
+	req, _ := http.NewRequest("GET", "https://upstream.example/", nil)
+	if _, err := rt.RoundTrip(req); err == nil {
+		t.Fatal("expected an error")
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.rts[0] != before {
+		t.Fatal("shard was retired for a non-connection-level error")
 	}
 }
