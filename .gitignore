@@ -1,3 +1,4 @@
 /anyech
 dist/
 .cache/
+anyech-doh-cache.db*

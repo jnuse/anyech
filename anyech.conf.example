@@ -316,3 +316,38 @@ trace-log = false
 # 写错类别名会直接报错，不会默默什么都不记。
 # [热重载]
 # trace-log-categories = all
+
+
+# ---------------------------------------------------------------------------
+# DoH 应答缓存（持久化 + 乐观 serve-stale）
+# ---------------------------------------------------------------------------
+# 当被代理的流量是 DoH（POST + Content-Type: application/dns-message）时，
+# anyech 会把应答存进本地 SQLite 数据库（纯 Go 实现，不依赖 C 编译器），
+# 重启后依然保留。
+#
+# 缓存键是规范化后的 DNS 问题（域名转小写 + 类型 + 类 + EDNS DO 位 + CD 位），
+# 过期时间取 DNS 应答里最小的 TTL（SOA MINIMUM 也算，用于否定应答）。
+# 命中缓存时会把 DNS 事务 ID 改写成客户端查询里的 ID。
+#
+# 「乐观」指 serve-stale（RFC 8767）：TTL 过期后仍立即返回旧应答，同时在后台
+# 向上游刷新；旧应答最多还能继续用 doh-cache-optimistic-ttl 这么久（默认
+# 72h，即 3 天）。这样上游偶尔抖动或 HTTP/2 连接假死时，最近解析过的域名
+# 不会在浏览器里变成 ERR_NAME_NOT_RESOLVED。
+#
+# TTL 为 0 的应答、被截断（TC）的应答、SERVFAIL/REFUSED 不会写入缓存；
+# 普通 POST 和 GET 请求不受影响。缓存命中/过期命中/未命中/写入/刷新都会在
+# trace 里记录为 doh_cache_* 事件。
+# [热重载]
+# doh-cache = true
+
+# SQLite 文件路径，留空表示可执行文件同目录下的 anyech-doh-cache.db。
+# [热重载]
+# doh-cache-file =
+
+# 过期后仍可继续返回旧应答的最长时间（乐观窗口）。0 表示过期立即回源。
+# [热重载]
+# doh-cache-optimistic-ttl = 72h
+
+# 最多保留多少条缓存；超过后淘汰最早写入的。
+# [热重载]
+# doh-cache-max-entries = 50000

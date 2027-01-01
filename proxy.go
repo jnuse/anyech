@@ -1401,6 +1401,16 @@ func newProxyHandler(cfg *config, rt http.RoundTripper, logger func(string, ...a
 // newProxyHandlerTraced is newProxyHandler with runtime tracing. A nil tracer
 // disables tracing without changing behaviour.
 func newProxyHandlerTraced(cfg *config, rt http.RoundTripper, logger func(string, ...any), tr *tracer) http.Handler {
+	return newProxyHandlerWithCache(cfg, rt, logger, tr, nil)
+}
+
+// newProxyHandlerWithCache is newProxyHandlerTraced with the persistent DoH
+// answer cache wrapped around the upstream transport. A nil cache disables it.
+func newProxyHandlerWithCache(cfg *config, rt http.RoundTripper, logger func(string, ...any), tr *tracer, cache *dohCache) http.Handler {
+	baseRT := rt
+	if cache != nil {
+		rt = newDohCachingTransport(rt, cache, tr, logger)
+	}
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(cfg.upstream)
@@ -1441,7 +1451,7 @@ func newProxyHandlerTraced(cfg *config, rt http.RoundTripper, logger func(string
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			rp.ServeHTTP(rec, r)
 			upstream := ""
-			if t, ok := rt.(*echTransport); ok {
+			if t, ok := baseRT.(*echTransport); ok {
 				upstream = t.activeConnectAddr()
 			}
 			logger("access: %s %s status=%d duration=%s upstream=%s canceled=%t",
@@ -1523,7 +1533,7 @@ func newProxyHandlerTraced(cfg *config, rt http.RoundTripper, logger func(string
 		rp.ServeHTTP(rec, r)
 
 		upstream := ""
-		if t, ok := rt.(*echTransport); ok {
+		if t, ok := baseRT.(*echTransport); ok {
 			upstream = t.activeConnectAddr()
 		}
 		canceled := r.Context().Err() != nil

@@ -27,6 +27,11 @@ type runtimeState struct {
 	// trace is the live tracer. It is replaced on reload when tracing is switched
 	// on or off, and reconfigured in place otherwise.
 	trace *tracer
+
+	// cache is the live persistent DoH answer cache. Like trace, it can be
+	// switched on or off and reopened on a different file by a reload; tuning
+	// values are updated in place.
+	cache *dohCache
 }
 
 // tracer returns the runtime tracer, tolerating a state that has no transport
@@ -74,6 +79,37 @@ func (rs *runtimeState) applyTraceConfig(cfg *traceConfig) (*tracer, error) {
 	}
 	rs.trace = cur
 	return cur, nil
+}
+
+// applyDohCacheConfig reconciles the live DoH cache with the newly parsed
+// settings. Switching it off closes the database; changing the file opens the
+// new one before closing the old; changing only tuning values updates them in
+// place. Failing to open the database aborts the reload.
+func (rs *runtimeState) applyDohCacheConfig(cfg *dohCacheConfig) (*dohCache, error) {
+	cur := rs.cache
+	if cfg == nil || !cfg.enabled {
+		if cur != nil {
+			cur.Close()
+			rs.cache = nil
+			log.Printf("DoH cache stopped")
+		}
+		return nil, nil
+	}
+	if cur != nil && cur.sameFile(*cfg) {
+		cur.updateConfig(*cfg)
+		rs.cache = cur
+		return cur, nil
+	}
+	next, err := openDohCache(*cfg, log.Printf)
+	if err != nil {
+		return nil, err
+	}
+	if cur != nil {
+		cur.Close()
+	}
+	rs.cache = next
+	log.Printf("DoH cache at %s", next.Path())
+	return next, nil
 }
 
 // errNeedsRestart marks a reload that parsed fine but changed only settings the
@@ -159,6 +195,10 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 	if err != nil {
 		return fmt.Errorf("reload trace log: %w", err)
 	}
+	newCache, err := rs.applyDohCacheConfig(newCfg.dohCache)
+	if err != nil {
+		return fmt.Errorf("reload doh cache: %w", err)
+	}
 
 	newTransport := newECHTransport(newCfg.upstream, echConfigList, log.Printf)
 	newTransport.trace = newTrace
@@ -167,7 +207,7 @@ func (rs *runtimeState) reload(srv *http.Server) error {
 		newCfg.upstream.Hostname(), upstreamPort(newCfg.upstream), newCfg.upstreamAddr, newCfg.upstreamAddrs, newCfg.hostsPaths)
 	newTransport.connectAddrs = connectAddrs
 	newTransport.addrSource = addrSource
-	newHandler := newProxyHandlerTraced(newCfg, newTransport, log.Printf, newTransport.trace)
+	newHandler := newProxyHandlerWithCache(newCfg, newTransport, log.Printf, newTransport.trace, newCache)
 
 	oldTransport := rs.transport
 	rs.transport = newTransport

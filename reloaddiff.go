@@ -159,6 +159,14 @@ func settingsForReload() []setting {
 			get: func(c *config) any { return c.dohIdleConnTimeout }},
 		{name: "doh-tls-handshake-timeout", kind: settingHot,
 			get: func(c *config) any { return c.dohTLSHandshakeTimeout }},
+		{name: "doh-cache", kind: settingHot,
+			get: func(c *config) any { return c.dohCache.enabled }},
+		{name: "doh-cache-file", kind: settingHot,
+			get: func(c *config) any { return c.dohCache.file }},
+		{name: "doh-cache-optimistic-ttl", kind: settingHot,
+			get: func(c *config) any { return c.dohCache.optimisticTTL }},
+		{name: "doh-cache-max-entries", kind: settingHot,
+			get: func(c *config) any { return c.dohCache.maxEntries }},
 	}
 }
 

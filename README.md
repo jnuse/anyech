@@ -70,7 +70,9 @@ actually publishes.
   the executable recording every request, dial decision, handshake, ECH fetch,
   reload and runtime sample, with begin/end pairs so a hang is visible as an
   unmatched begin.
-- **Zero dependencies.** Standard library only.
+- **Pure Go, no cgo.** Each requires only the standard library except the DoH
+  answer cache, which uses the pure-Go SQLite driver `modernc.org/sqlite`
+  (transpiled C, no cgo, no C compiler needed).
 
 ## Requirements
 
@@ -208,6 +210,10 @@ annotated Chinese reference.
 | `doh-max-idle-conns` | DoH `MaxIdleConns` (default `4`). |
 | `doh-idle-conn-timeout` | DoH `IdleTimeout` (default `60s`). |
 | `doh-tls-handshake-timeout` | DoH TLS handshake timeout (default `10s`). |
+| `doh-cache` | Cache DoH answers in a local SQLite database and serve stale answers optimistically (default `true`). Only `POST` requests with `Content-Type: application/dns-message` are affected. |
+| `doh-cache-file` | SQLite file path; empty means `anyech-doh-cache.db` next to the executable. |
+| `doh-cache-optimistic-ttl` | How long an expired answer may still be served while it is refreshed in the background (default `72h`). |
+| `doh-cache-max-entries` | Upper bound on cached entries; the oldest are evicted beyond it (default `50000`). |
 | `access-log` | Log one access line per request with status, duration, upstream address, and client cancellation. |
 | `ech-config-list` | Base64 `ECHConfigList` to use as the source config (e.g. the `ech` value from a DNS `HTTPS`/`SVCB` record). |
 | `ech-from-dns` | Fetch the source `ECHConfigList` from the upstream's DNS `HTTPS` record over DoH. Mutually exclusive with `ech-config-list`. |
@@ -323,6 +329,7 @@ values:
 | `health-check-enabled`, `health-check-interval`, `health-check-timeout` | Background health probes restart with the new settings. |
 | `upstream-h2-ping-interval`, `upstream-h2-ping-timeout`, `upstream-h2-write-byte-timeout`, `upstream-conn-max-lifetime` | New connections and the recycling loop use the new values. |
 | `trace-log`, `trace-log-dir`, `trace-log-max-size`, `trace-log-max-files`, `trace-log-flush-interval`, `trace-log-headers`, `trace-log-categories` | Tracing starts, stops or is reconfigured; the current file is kept unless the directory changes. |
+| `doh-cache`, `doh-cache-file`, `doh-cache-optimistic-ttl`, `doh-cache-max-entries` | The cache opens, closes or is tuned in place; cached entries are kept across a path change only if the same file is reopened (they live in that file). |
 
 **Requires a restart** — listener/HTTP-server construction settings:
 
@@ -548,6 +555,26 @@ ech-from-dns = true
 ech-refresh = 5m
 ```
 
+#### DoH answer cache
+
+When the proxied traffic is DoH (`POST` with `Content-Type:
+application/dns-message`), anyech keeps a persistent cache of answers in a
+local SQLite database (`doh-cache = true` by default). The cache key is the
+canonical DNS question (name lower-cased, type, class, EDNS DO bit, CD bit) and
+the lifetime of an answer is taken from the minimum TTL in the DNS response
+(SOA MINIMUM also caps negative answers). The transaction ID in the cached
+response is rewritten to match each client query.
+
+Caching is optimistic (serve-stale, RFC 8767): an answer whose TTL has expired is
+still returned immediately while anyech refreshes it from upstream in the
+background. It keeps being served for up to `doh-cache-optimistic-ttl`
+(default `72h`, i.e. 3 days) after expiry, so a transient upstream failure or a
+stalled HTTP/2 connection does not turn into a browser-visible
+`ERR_NAME_NOT_RESOLVED` for a name that was resolved recently. Responses with
+TTL 0, truncated responses, and server failures are never stored; ordinary
+POSTs and GETs are never cached. Cache hits, stale hits, misses, stores and
+refresh attempts appear in the trace as `doh_cache_*` events.
+
 ### Two-hop deployment with inbound TLS termination
 
 A common shape is:
@@ -601,6 +628,7 @@ so the service account must be able to write to that directory.
 | `main.go` | Entry point, config loading/validation, wiring, periodic ECH refresh. |
 | `proxy.go` | `echTransport`: custom `DialTLSContext`, mandatory-ECH assertion, retry-config adoption, sticky address failover, and the `ReverseProxy` handler. |
 | `trace.go`, `trace_runtime.go`, `trace_parse.go` | Continuous runtime tracing: event queue, file rotation, flushing, runtime sampling, and parsing of the `trace-log-*` settings. |
+| `dohcache.go` | Persistent optimistic DoH answer cache: DNS wire-format query/response parsing, cache lookup/store/prune, serve-stale with background refresh, and the SQLite-backed store. |
 | `ech.go` | `ECHConfigList` parsing, validation, and construction (including overrides and from-scratch synthesis). |
 | `wire.go` | Minimal TLS presentation-language reader/writer for the ECH wire format. |
 | `dns.go` | DoH lookup of `HTTPS` (type 65) records and `ech` SvcParam extraction. |

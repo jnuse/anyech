@@ -85,6 +85,12 @@ type fileConfig struct {
 	DohIdleConnTimeout     *time.Duration
 	DohTLSHandshakeTimeout *time.Duration
 
+	// Persistent optimistic DoH answer cache.
+	DohCache              *bool
+	DohCacheFile          *string
+	DohCacheOptimisticTTL *time.Duration
+	DohCacheMaxEntries    *int
+
 	AccessLog *bool
 }
 
@@ -281,6 +287,14 @@ func (fc *fileConfig) set(key, val string) error {
 		return duration(&fc.DohIdleConnTimeout)
 	case "doh-tls-handshake-timeout":
 		return duration(&fc.DohTLSHandshakeTimeout)
+	case "doh-cache":
+		return boolean(&fc.DohCache)
+	case "doh-cache-file":
+		str(&fc.DohCacheFile)
+	case "doh-cache-optimistic-ttl":
+		return duration(&fc.DohCacheOptimisticTTL)
+	case "doh-cache-max-entries":
+		return integer(&fc.DohCacheMaxEntries)
 	case "access-log":
 		return boolean(&fc.AccessLog)
 	default:

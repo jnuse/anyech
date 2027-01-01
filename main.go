@@ -93,6 +93,9 @@ type config struct {
 	dohMaxIdleConns        int
 	dohIdleConnTimeout     time.Duration
 	dohTLSHandshakeTimeout time.Duration
+
+	// Persistent optimistic DoH answer cache.
+	dohCache *dohCacheConfig
 }
 
 const (
@@ -237,6 +240,9 @@ func validateConfigInputs(cfg *config) error {
 		return err
 	}
 	if err := checkTraceWritable(cfg.trace); err != nil {
+		return err
+	}
+	if err := checkDohCacheWritable(cfg.dohCache); err != nil {
 		return err
 	}
 	return nil
@@ -386,6 +392,12 @@ func configFromFile(fc *fileConfig, path string) (*config, error) {
 	cfg.dohMaxIdleConns = num(fc.DohMaxIdleConns, defaultDohMaxIdleConns)
 	cfg.dohIdleConnTimeout = dur(fc.DohIdleConnTimeout, defaultDohIdleConnTimeout)
 	cfg.dohTLSHandshakeTimeout = dur(fc.DohTLSHandshakeTimeout, defaultDohTLSHandshakeTimeout)
+	cfg.dohCache = &dohCacheConfig{
+		enabled:       boolean(fc.DohCache, defaultDohCacheEnabled),
+		file:          str(fc.DohCacheFile, ""),
+		optimisticTTL: dur(fc.DohCacheOptimisticTTL, defaultDohCacheOptimisticTTL),
+		maxEntries:    num(fc.DohCacheMaxEntries, defaultDohCacheMaxEntries),
+	}
 
 	if v := str(fc.SNIAllow, ""); v != "" {
 		// splitList returns an empty (non-nil) slice when the value holds only
@@ -553,6 +565,14 @@ func validateNumericSettings(c *config) error {
 	if c.dohTLSHandshakeTimeout <= 0 {
 		return errors.New("doh-tls-handshake-timeout must be positive")
 	}
+	if c.dohCache != nil {
+		if c.dohCache.optimisticTTL < 0 {
+			return errors.New("doh-cache-optimistic-ttl must not be negative")
+		}
+		if c.dohCache.maxEntries <= 0 {
+			return errors.New("doh-cache-max-entries must be positive")
+		}
+	}
 	return nil
 }
 
@@ -599,6 +619,15 @@ func (c *config) dohOptions() dohOptions {
 		idleConnTimeout:     c.dohIdleConnTimeout,
 		tlsHandshakeTimeout: c.dohTLSHandshakeTimeout,
 	}
+}
+
+// cachePathOrEmpty renders the DoH cache path for the trace's process_start
+// event, tolerating a disabled cache.
+func cachePathOrEmpty(c *dohCache) string {
+	if c == nil {
+		return ""
+	}
+	return c.Path()
 }
 
 func splitList(s string) []string {
@@ -648,6 +677,27 @@ func run(cfg *config) error {
 		log.Printf("tracing to %s", tr.Path())
 	}
 
+	var cache *dohCache
+	if cfg.dohCache != nil {
+		cache, err = openDohCache(*cfg.dohCache, log.Printf)
+	}
+	if err != nil {
+		if tr != nil {
+			tr.Close()
+		}
+		return err
+	}
+	if cache != nil {
+		defer func() {
+			if state != nil {
+				state.cache.Close()
+				return
+			}
+			cache.Close()
+		}()
+		log.Printf("DoH cache at %s", cache.Path())
+	}
+
 	transport := newECHTransport(cfg.upstream, echConfigList, log.Printf)
 	transport.trace = tr
 	transport.Configure(cfg.transportOptions())
@@ -656,24 +706,25 @@ func run(cfg *config) error {
 	transport.connectAddrs = connectAddrs
 	transport.addrSource = addrSource
 	tr.traceProcessState(map[string]any{
-		"version":       version,
-		"config":        cfg.configPath,
-		"listen":        cfg.listen,
-		"upstream":      cfg.upstream.Redacted(),
-		"upstream_path": cfg.upstreamPath,
-		"ech_from_dns":  cfg.fetchFromDNS,
-		"ech_dns_name":  cfg.echDNSName,
-		"doh":           cfg.dohURL,
-		"ech_refresh":   durationString(cfg.echRefresh),
-		"ech_configs":   len(cfg.echConfigList),
-		"inbound_tls":   cfg.tlsCert != "",
-		"sni_allow":     cfg.sniAllow,
-		"addr_source":   addrSource,
-		"addrs":         connectAddrs,
-		"trace_file":    tr.Path(),
-		"trace_headers": cfg.trace.includeHeaders,
+		"version":        version,
+		"config":         cfg.configPath,
+		"listen":         cfg.listen,
+		"upstream":       cfg.upstream.Redacted(),
+		"upstream_path":  cfg.upstreamPath,
+		"ech_from_dns":   cfg.fetchFromDNS,
+		"ech_dns_name":   cfg.echDNSName,
+		"doh":            cfg.dohURL,
+		"ech_refresh":    durationString(cfg.echRefresh),
+		"ech_configs":    len(cfg.echConfigList),
+		"inbound_tls":    cfg.tlsCert != "",
+		"sni_allow":      cfg.sniAllow,
+		"addr_source":    addrSource,
+		"addrs":          connectAddrs,
+		"trace_file":     tr.Path(),
+		"trace_headers":  cfg.trace.includeHeaders,
+		"doh_cache_file": cachePathOrEmpty(cache),
 	})
-	handler := newProxyHandlerTraced(cfg, transport, log.Printf, tr)
+	handler := newProxyHandlerWithCache(cfg, transport, log.Printf, tr, cache)
 
 	srv := &http.Server{
 		Addr:              cfg.listen,
@@ -747,7 +798,7 @@ func run(cfg *config) error {
 	// listener keeps running so existing connections are not dropped; only new
 	// upstream connections pick up the change. Settings that would require
 	// rebinding the listener are reported as needing a restart.
-	state = &runtimeState{transport: transport, handler: handler, cfg: cfg, inbound: inbound, trace: tr}
+	state = &runtimeState{transport: transport, handler: handler, cfg: cfg, inbound: inbound, trace: tr, cache: cache}
 	reloadCh := watchReload()
 
 	errCh := make(chan error, 1)
