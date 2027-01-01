@@ -710,7 +710,7 @@ func (t *dohCachingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			"stale_left": durationString(entry.staleUntil.Sub(now)),
 		})
 		if t.cache.allowRefresh(q.key, now) {
-			t.startRefresh(req, data, q)
+			t.startBackgroundFetch(req, data, q, "refresh")
 		}
 		return cachedDoHResponse(req, entry, q.id), nil
 	}
@@ -721,6 +721,20 @@ func (t *dohCachingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
+		// A browser often sends an HTTPS/SVCB (type 65) query alongside A and
+		// AAAA and cancels it within milliseconds, before upstream answers.
+		// Nothing was stored, so the next visit sends the same query again.
+		// Finish the query in the background on the cache's own context and
+		// store the answer; the client is already gone, and DoH queries are
+		// idempotent so the extra upstream request is harmless.
+		if errors.Is(err, context.Canceled) || errors.Is(req.Context().Err(), context.Canceled) {
+			if t.cache.allowRefresh(q.key, t.cache.now()) {
+				t.cache.traceEvent("doh_cache_fill_start", q, map[string]any{
+					"name": q.name, "qtype": q.qtype,
+				})
+				t.startBackgroundFetch(req, data, q, "fill")
+			}
+		}
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK || !isDoHResponse(resp.Header) {
@@ -762,14 +776,18 @@ func (t *dohCachingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return resp, nil
 }
 
-// startRefresh launches one background upstream request for a stale entry.
-func (t *dohCachingTransport) startRefresh(req *http.Request, data []byte, q dnsQuery) {
+// startBackgroundFetch launches one background upstream request, either to
+// refresh a stale entry ("refresh") or to finish a query the client canceled
+// before it was answered ("fill").
+func (t *dohCachingTransport) startBackgroundFetch(req *http.Request, data []byte, q dnsQuery, kind string) {
 	clone := req.Clone(t.cache.ctx)
 	clone.Body = io.NopCloser(bytes.NewReader(data))
 	clone.ContentLength = int64(len(data))
 	clone.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
+	okName := "doh_cache_" + kind
+	failName := okName + "_failed"
 	t.cache.refreshWG.Add(1)
 	go func() {
 		defer t.cache.refreshWG.Done()
@@ -778,14 +796,14 @@ func (t *dohCachingTransport) startRefresh(req *http.Request, data []byte, q dns
 		clone = clone.WithContext(ctx)
 		resp, err := t.base.RoundTrip(clone)
 		if err != nil {
-			t.cache.traceEvent("doh_cache_refresh_failed", q, map[string]any{
+			t.cache.traceEvent(failName, q, map[string]any{
 				"name": q.name, "qtype": q.qtype, "err": err.Error(),
 			})
 			return
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK || !isDoHResponse(resp.Header) {
-			t.cache.traceEvent("doh_cache_refresh_failed", q, map[string]any{
+			t.cache.traceEvent(failName, q, map[string]any{
 				"name": q.name, "qtype": q.qtype, "status": resp.StatusCode,
 			})
 			return
@@ -803,7 +821,7 @@ func (t *dohCachingTransport) startRefresh(req *http.Request, data []byte, q dns
 			return
 		}
 		if err := t.cache.store(q.key, body, cloneHeader(resp.Header), t.cache.now(), lifetime); err != nil {
-			t.logf("doh-cache: refresh store %s: %v", q.name, err)
+			t.logf("doh-cache: %s store %s: %v", kind, q.name, err)
 			return
 		}
 		args := map[string]any{
@@ -812,7 +830,7 @@ func (t *dohCachingTransport) startRefresh(req *http.Request, data []byte, q dns
 		if empty {
 			args["empty"] = true
 		}
-		t.cache.traceEvent("doh_cache_refresh", q, args)
+		t.cache.traceEvent(okName, q, args)
 	}()
 }
 

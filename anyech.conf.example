@@ -335,8 +335,11 @@ trace-log = false
 # 不会在浏览器里变成 ERR_NAME_NOT_RESOLVED。
 #
 # TTL 为 0 的应答、被截断（TC）的应答、SERVFAIL/REFUSED 不会写入缓存；
-# 普通 POST 和 GET 请求不受影响。缓存命中/过期命中/未命中/写入/刷新都会在
-# trace 里记录为 doh_cache_* 事件。
+# 普通 POST 和 GET 请求不受影响。若客户端在拿到应答前就取消了一次可缓存的
+# DoH 查询（浏览器对 HTTPS/SVCB 查询经常在几毫秒内取消），anyech 会在后台把
+# 这次查询完成并写入缓存，下次同样的查询直接命中。
+# 缓存命中/过期命中/未命中/写入/刷新/后台补全都会在 trace 里记录为
+# doh_cache_* 事件。
 # [热重载]
 # doh-cache = true
 

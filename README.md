@@ -576,8 +576,12 @@ NOERROR/NXDOMAIN answer with no records to take a TTL from is cached with the
 short `doh-cache-empty-ttl` lifetime (default `30s`) and then refreshed in the
 background like any stale answer. Responses with an explicit TTL 0, truncated
 responses, and server failures are never stored; ordinary POSTs and GETs are
-never cached. Cache hits, stale hits, misses, stores and
-refresh attempts appear in the trace as `doh_cache_*` events.
+never cached. If the client cancels a cacheable DoH query before upstream
+answers (browsers routinely cancel HTTPS/SVCB queries within milliseconds), the
+query is finished in the background and its answer stored, so the next query is
+a cache hit instead of another upstream request. Cache hits, stale hits, misses,
+stores, refreshes and background fills appear in the trace as `doh_cache_*`
+events (`doh_cache_fill_start`, `doh_cache_fill`, `doh_cache_fill_failed`).
 
 ### Two-hop deployment with inbound TLS termination
 

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -722,5 +724,87 @@ func TestDohCacheCachesEmptyAnswer(t *testing.T) {
 	sendDoHRequest(t, rtOff, 2, "example.com", 65).Body.Close()
 	if fakeOff.calls.Load() != 2 {
 		t.Fatalf("disabled empty cache: calls = %d, want 2", fakeOff.calls.Load())
+	}
+}
+
+// TestDohCacheFillsCanceledQueryInBackground checks that when the client
+// cancels a DoH query before upstream answers (browsers routinely do this for
+// HTTPS/SVCB queries within milliseconds), the query is still finished in the
+// background and its answer stored, so the next query is a cache hit instead of
+// another upstream request.
+func TestDohCacheFillsCanceledQueryInBackground(t *testing.T) {
+	cache := newTestCache(t)
+
+	started := make(chan struct{}, 1)
+	var calls atomic.Int32
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			// First attempt is the client's request: hang until it cancels.
+			started <- struct{}{}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		// Background fill: finish normally.
+		body := dnsRespMsg(1, "cancel.example", 65, 0, false, nil, nil)
+		hdr := http.Header{"Content-Type": []string{"application/dns-message"}}
+		return &http.Response{
+			Status: "200 OK", StatusCode: 200, Proto: "HTTP/2.0", ProtoMajor: 2,
+			Header: hdr, Body: io.NopCloser(bytes.NewReader(body)),
+			ContentLength: int64(len(body)), Request: req,
+		}, nil
+	})
+	rt := newDohCachingTransport(base, cache, nil, t.Logf)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	body := dnsQueryMsg(1, "cancel.example", 65, false, false)
+	req, _ := http.NewRequestWithContext(ctx, "POST", "https://upstream.example/linuxdo", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.ContentLength = int64(len(body))
+
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := rt.RoundTrip(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		errCh <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-errCh:
+		if err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("RoundTrip error = %v, want context canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RoundTrip did not return after cancel")
+	}
+
+	// Wait for the background fill to store the answer.
+	key := mustQueryKey(t, "cancel.example", 65)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entry, err := cache.lookup(key, cache.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("canceled query was not filled in the background (calls=%d)", calls.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The next query is served from cache: one canceled call + one fill call.
+	resp := sendDoHRequest(t, rt, 2, "cancel.example", 65)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (canceled + one background fill)", calls.Load())
 	}
 }
